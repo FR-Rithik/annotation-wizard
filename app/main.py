@@ -96,6 +96,7 @@ def sample_dataset():
         SAMPLE_DATASET_FILE,
         media_type="application/zip",
         filename="sample-road-dataset.zip",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
     )
 
 

@@ -390,7 +390,7 @@ async function loadDemoImage() {
     const blob = await response.blob();
     const file = new File([blob], DEMO_IMAGE_NAME, { type: "image/jpeg" });
     selectFile(file);
-    setMessage(elements.formMessage, "Demo image loaded! Click 'Analyze' to scan.", "success");
+    await analyzeImage();
   } catch (err) {
     setMessage(elements.formMessage, "Failed to load demo image: " + err.message, "error");
   }
@@ -517,6 +517,7 @@ function resetZipUpload() {
     URL.revokeObjectURL(window.currentZipUrl);
     window.currentZipUrl = null;
   }
+  window.labeledJobId = null;
   elements.zipProgressArea.classList.add("hidden");
   elements.zipProgressFill.style.width = "0%";
   elements.zipProgressFill.classList.remove("indeterminate");
@@ -569,7 +570,8 @@ async function labelDataset() {
         if (xhr.status >= 200 && xhr.status < 300) {
           elements.zipProgressFill.style.width = "100%";
           elements.zipProgressText.textContent = "Complete! Preparing download…";
-          resolve(xhr.response);
+          const jobId = xhr.getResponseHeader("X-Job-Id") || null;
+          resolve({ blob: xhr.response, jobId });
         } else {
           // Try to read error from blob
           const reader = new FileReader();
@@ -594,8 +596,9 @@ async function labelDataset() {
     });
 
     // Show download button instead of auto-downloading
-    const blob = new Blob([result], { type: "application/zip" });
-    window.currentZipUrl = URL.createObjectURL(blob);
+    const zipBlob = new Blob([result.blob], { type: "application/zip" });
+    window.currentZipUrl = URL.createObjectURL(zipBlob);
+    window.labeledJobId = result.jobId;
     elements.zipDownload.setAttribute("href", window.currentZipUrl);
     elements.zipDownload.setAttribute("download", "annotation-wizard-labeled.zip");
     elements.zipDownload.style.display = "block";

@@ -66,11 +66,13 @@ class UpdateStatusRequest(BaseModel):
 @router.post("/label")
 async def label_dataset(
     file: UploadFile = File(...),
+    db: Session = Depends(get_db),
     client: ApiClient = Depends(get_current_client),
 ):
     """
     Upload a ZIP of images and receive a YOLO-labeled dataset ZIP.
-    Keeps legacy direct auto-labeling pipeline intact.
+    Also creates a DatasetJob so the canvas editor can load results
+    without re-running model inference.
     """
     filename = file.filename or ""
 
@@ -96,6 +98,8 @@ async def label_dataset(
             label_dataset_zip,
             uploaded_zip,
             working_directory,
+            db,
+            client.id,
         )
 
         logger.info(
@@ -104,7 +108,7 @@ async def label_dataset(
             stats,
         )
 
-        return FileResponse(
+        response = FileResponse(
             path=output_zip,
             media_type="application/zip",
             filename="annotation-wizard-labeled.zip",
@@ -113,6 +117,15 @@ async def label_dataset(
                 working_directory,
             ),
         )
+
+        # Expose the canvas job ID so the frontend can open the editor
+        # without re-running inference.
+        job_id = stats.get("job_id")
+        if job_id:
+            response.headers["X-Job-Id"] = str(job_id)
+            response.headers["Access-Control-Expose-Headers"] = "X-Job-Id"
+
+        return response
 
     except ValueError as exc:
         if working_directory is not None:
@@ -149,8 +162,9 @@ async def create_job(
     client: ApiClient = Depends(get_current_client),
 ):
     """
-    Upload a single image, multiple images, or a ZIP archive to create a dataset job.
-    Model predictions are generated and saved for human-in-the-loop review.
+    Upload a single image, multiple images, or a ZIP archive (containing images and YOLO labels)
+    to create a dataset job for human-in-the-loop review.
+    Existing YOLO format labels are parsed directly without running model inference.
     """
     uploaded_files: list[UploadFile] = []
     if files:

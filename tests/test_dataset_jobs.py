@@ -166,3 +166,59 @@ def test_job_not_found(client):
     headers = {"X-API-Key": "valid-key-123"}
     res = client.get("/datasets/jobs/nonexistent_id", headers=headers)
     assert res.status_code == 404
+
+
+def test_create_dataset_job_with_prelabeled_yolo_zip(client):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        # 200x200 image
+        zf.writestr("images/test_road.jpg", _create_sample_image_bytes(200, 200))
+        # YOLO label: class_id x_center y_center width height
+        # Box 1: 0 (D00) at center (0.5, 0.5) size (0.2, 0.4) -> x: 80 to 120, y: 60 to 140
+        # Box 2: 1 (D10) at (0.2, 0.3) size (0.1, 0.2) -> x: 30 to 50, y: 40 to 80
+        zf.writestr("labels/test_road.txt", "0 0.5 0.5 0.2 0.4\n1 0.2 0.3 0.1 0.2\n")
+        zf.writestr("classes.txt", "D00\nD10\nD20\nD40\n")
+
+    headers = {"X-API-Key": "valid-key-123"}
+    response = client.post(
+        "/datasets/jobs",
+        files={"file": ("prelabeled.zip", buf.getvalue(), "application/zip")},
+        data={"name": "prelabeled_dataset"},
+        headers=headers,
+    )
+    assert response.status_code == 201
+    job_data = response.json()
+    assert job_data["total_images"] == 1
+    assert job_data["total_annotations"] == 2
+
+    # Get details
+    get_res = client.get(f"/datasets/jobs/{job_data['job_id']}", headers=headers)
+    assert get_res.status_code == 200
+    images = get_res.json()["images"]
+    assert len(images) == 1
+    image_id = images[0]["id"]
+
+    # Verify annotations were parsed directly from YOLO label file
+    ann_res = client.get(f"/datasets/jobs/{job_data['job_id']}/images/{image_id}", headers=headers)
+    assert ann_res.status_code == 200
+    anns = ann_res.json()["annotations"]
+    assert len(anns) == 2
+
+    # Check box 1
+    b1 = next(a for a in anns if a["class_id"] == 0)
+    assert b1["class_name"] == "D00"
+    assert b1["x_min"] == 80.0
+    assert b1["x_max"] == 120.0
+    assert b1["y_min"] == 60.0
+    assert b1["y_max"] == 140.0
+    assert b1["is_prediction"] is False
+
+    # Check box 2
+    b2 = next(a for a in anns if a["class_id"] == 1)
+    assert b2["class_name"] == "D10"
+    assert b2["x_min"] == 30.0
+    assert b2["x_max"] == 50.0
+    assert b2["y_min"] == 40.0
+    assert b2["y_max"] == 80.0
+    assert b2["is_prediction"] is False
+

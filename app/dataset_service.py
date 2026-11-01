@@ -317,7 +317,9 @@ def save_uploaded_zip(
 def label_dataset_zip(
     zip_path: Path,
     working_directory: Path,
-) -> tuple[Path, dict[str, int]]:
+    db: Session | None = None,
+    client_id: int | None = None,
+) -> tuple[Path, dict[str, Any]]:
     """
     Main dataset auto-labeling pipeline.
 
@@ -330,6 +332,10 @@ def label_dataset_zip(
             classes.txt
             data.yaml
             dataset_info.txt
+
+    When *db* is provided, a DatasetJob with images and annotations is also
+    persisted so the canvas editor can load the results without re-running
+    inference.  The returned stats dict will include a ``job_id`` key.
     """
     if not zipfile.is_zipfile(zip_path):
         raise ValueError("Uploaded file is not a valid ZIP archive")
@@ -424,6 +430,35 @@ def label_dataset_zip(
         total_detections = 0
         failed_images: list[dict[str, str]] = []
 
+        # ── Optionally prepare a DatasetJob for the canvas editor ──
+        job: DatasetJob | None = None
+        job_storage_root: Path | None = None
+        job_images_dir: Path | None = None
+
+        if db is not None:
+            job_id = uuid.uuid4().hex[:12]
+            job_storage_root = (
+                Path(settings.dataset_storage_dir) / job_id
+            ).resolve()
+            job_images_dir = job_storage_root / "images"
+            job_images_dir.mkdir(parents=True, exist_ok=True)
+
+            clean_name = zip_path.stem or f"dataset_{job_id}"
+            job = DatasetJob(
+                id=job_id,
+                name=clean_name,
+                client_id=client_id,
+                status="processing",
+                total_images=len(image_infos),
+                reviewed_images=0,
+                total_annotations=0,
+                storage_dir=str(job_storage_root),
+            )
+            db.add(job)
+            db.commit()
+
+        total_job_annotations = 0
+
         for index, (info, relative_path) in enumerate(
             image_infos,
             start=1,
@@ -491,6 +526,58 @@ def label_dataset_zip(
 
                 total_detections += len(detections)
 
+                # ── Persist image + annotations to DB for canvas ──
+                if db is not None and job is not None and job_images_dir is not None:
+                    img_name = relative_path.name
+                    dest_path = job_images_dir / img_name
+                    dest_path.write_bytes(image_bytes)
+
+                    dataset_image = DatasetImage(
+                        job_id=job.id,
+                        filename=img_name,
+                        relative_path=f"images/{img_name}",
+                        width=image_width,
+                        height=image_height,
+                        status="not_reviewed",
+                        order_index=index - 1,
+                    )
+                    db.add(dataset_image)
+                    db.flush()
+
+                    for det in detections:
+                        try:
+                            x1, y1, x2, y2 = (float(v) for v in det["bbox"])
+                            class_id_val = int(det["class_id"])
+                            class_name_val = str(
+                                det.get("class_name", ID_TO_CLASS.get(class_id_val, "D00"))
+                            )
+                            conf = float(det.get("confidence", 0.0))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+
+                        x1 = max(0.0, min(x1, float(image_width)))
+                        y1 = max(0.0, min(y1, float(image_height)))
+                        x2 = max(0.0, min(x2, float(image_width)))
+                        y2 = max(0.0, min(y2, float(image_height)))
+
+                        if x2 <= x1 or y2 <= y1:
+                            continue
+
+                        annotation = Annotation(
+                            image_id=dataset_image.id,
+                            class_id=class_id_val,
+                            class_name=class_name_val,
+                            x_min=round(x1, 2),
+                            y_min=round(y1, 2),
+                            x_max=round(x2, 2),
+                            y_max=round(y2, 2),
+                            confidence=round(conf, 4),
+                            is_prediction=True,
+                            is_modified=False,
+                        )
+                        db.add(annotation)
+                        total_job_annotations += 1
+
             except ValueError as exc:
                 # Bad image files should not destroy the entire job.
                 failed_images.append(
@@ -545,13 +632,28 @@ def label_dataset_zip(
             output_zip,
         )
 
-    stats = {
+    # ── Finalize the DB job ──
+    if db is not None and job is not None:
+        job.total_images = processed_images
+        job.total_annotations = total_job_annotations
+        job.status = "ready_for_review"
+        db.commit()
+        db.refresh(job)
+        logger.info(
+            "Canvas job created alongside labeling: id=%s images=%d annotations=%d",
+            job.id, job.total_images, job.total_annotations,
+        )
+
+    stats: dict[str, Any] = {
         "total_images": len(image_infos),
         "processed_images": processed_images,
         "images_with_detections": images_with_detections,
         "total_detections": total_detections,
         "failed_images": len(failed_images),
     }
+
+    if job is not None:
+        stats["job_id"] = job.id
 
     logger.info(
         "Dataset labeling completed: %s",
@@ -601,6 +703,116 @@ CLASS_IDS = {
 ID_TO_CLASS = {v: k for k, v in CLASS_IDS.items()}
 
 
+def _parse_yolo_label_content(
+    label_text: str,
+    image_width: int,
+    image_height: int,
+    class_map: dict[int, str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Parse YOLO formatted annotation lines:
+    <class_id> <x_center> <y_center> <width> <height> [<confidence>]
+    where coordinates are normalized between 0.0 and 1.0.
+    """
+    annotations: list[dict[str, Any]] = []
+    if image_width <= 0 or image_height <= 0:
+        return annotations
+
+    cm = class_map or ID_TO_CLASS
+
+    for line in label_text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+
+        try:
+            class_id = int(parts[0])
+            class_name = cm.get(class_id, ID_TO_CLASS.get(class_id, f"Class_{class_id}"))
+        except ValueError:
+            raw_cname = parts[0].upper()
+            class_id = CLASS_IDS.get(raw_cname, 0)
+            class_name = ID_TO_CLASS.get(class_id, raw_cname)
+
+        try:
+            x_center = float(parts[1])
+            y_center = float(parts[2])
+            box_w = float(parts[3])
+            box_h = float(parts[4])
+            conf = float(parts[5]) if len(parts) >= 6 else None
+        except ValueError:
+            continue
+
+        # Convert normalized center-based coordinates to pixel bounding box [x_min, y_min, x_max, y_max]
+        x_min = (x_center - box_w / 2.0) * float(image_width)
+        y_min = (y_center - box_h / 2.0) * float(image_height)
+        x_max = (x_center + box_w / 2.0) * float(image_width)
+        y_max = (y_center + box_h / 2.0) * float(image_height)
+
+        if x_min > x_max:
+            x_min, x_max = x_max, x_min
+        if y_min > y_max:
+            y_min, y_max = y_max, y_min
+
+        x_min = max(0.0, min(x_min, float(image_width)))
+        y_min = max(0.0, min(y_min, float(image_height)))
+        x_max = max(0.0, min(x_max, float(image_width)))
+        y_max = max(0.0, min(y_max, float(image_height)))
+
+        if (x_max - x_min) < 2.0 or (y_max - y_min) < 2.0:
+            continue
+
+        annotations.append({
+            "class_id": class_id,
+            "class_name": class_name,
+            "x_min": round(x_min, 2),
+            "y_min": round(y_min, 2),
+            "x_max": round(x_max, 2),
+            "y_max": round(y_max, 2),
+            "confidence": round(conf, 4) if conf is not None else None,
+            "is_prediction": False,
+            "is_modified": False,
+        })
+
+    return annotations
+
+
+def _find_matching_label(
+    img_name: str,
+    original_stem: str,
+    safe_path: Path,
+    extracted_labels: dict[str, str],
+) -> str | None:
+    """Find corresponding label content for an image."""
+    # 1. Exact path match with .txt
+    key_path = safe_path.with_suffix(".txt").as_posix().casefold()
+    if key_path in extracted_labels:
+        return extracted_labels[key_path]
+
+    # 2. If image in images/, check labels/
+    parts = list(safe_path.parts)
+    if parts and parts[0].casefold() == "images":
+        parts[0] = "labels"
+        label_mapped = PurePosixPath(*parts).with_suffix(".txt").as_posix().casefold()
+        if label_mapped in extracted_labels:
+            return extracted_labels[label_mapped]
+
+    # 3. Match by original stem
+    stem_key = original_stem.casefold()
+    if stem_key in extracted_labels:
+        return extracted_labels[stem_key]
+
+    # 4. Match by resulting image name stem
+    img_stem = Path(img_name).stem.casefold()
+    if img_stem in extracted_labels:
+        return extracted_labels[img_stem]
+
+    return None
+
+
 def create_dataset_job(
     db: Session,
     client_id: int | None,
@@ -608,8 +820,8 @@ def create_dataset_job(
     files_data: list[tuple[str, bytes]],
 ) -> DatasetJob:
     """
-    Create a dataset job from an uploaded ZIP archive or individual image files.
-    Runs YOLO ONNX prediction on each image and persists initial bounding boxes.
+    Create a dataset job from an uploaded ZIP archive or individual files.
+    Parses existing YOLO label files (.txt) directly without running model inference.
     """
     if not files_data:
         raise ValueError("No files provided for dataset job.")
@@ -621,7 +833,9 @@ def create_dataset_job(
     images_dir = storage_root / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
 
-    extracted_images: list[tuple[str, bytes]] = []
+    extracted_images: list[tuple[str, bytes, str, Path]] = []
+    extracted_labels: dict[str, str] = {}
+    custom_class_map: dict[int, str] | None = None
 
     # Check if single uploaded file is a ZIP archive
     if len(files_data) == 1 and files_data[0][0].lower().endswith(".zip"):
@@ -651,6 +865,29 @@ def create_dataset_job(
 
                 safe_path = _validate_member_path(info.filename)
                 ext = safe_path.suffix.lower()
+
+                # Collect label files (.txt)
+                if ext == ".txt":
+                    if safe_path.name.lower() == "classes.txt":
+                        try:
+                            classes_text = archive.open(info, "r").read().decode("utf-8", errors="ignore")
+                            custom_class_map = {
+                                idx: cname.strip()
+                                for idx, cname in enumerate(classes_text.splitlines())
+                                if cname.strip()
+                            }
+                        except Exception:
+                            pass
+                        continue
+
+                    try:
+                        lbl_text = archive.open(info, "r").read().decode("utf-8", errors="ignore")
+                        extracted_labels[safe_path.as_posix().casefold()] = lbl_text
+                        extracted_labels[safe_path.stem.casefold()] = lbl_text
+                    except Exception:
+                        pass
+                    continue
+
                 if ext not in ALLOWED_IMAGE_EXTENSIONS:
                     continue
 
@@ -664,7 +901,7 @@ def create_dataset_job(
                     raise ValueError("The uncompressed dataset is too large.")
 
                 img_name = safe_path.name
-                # Avoid collision if multiple folders have same filename
+                original_stem = safe_path.stem
                 counter = 1
                 base_stem = safe_path.stem
                 while img_name.lower() in seen_names:
@@ -674,15 +911,38 @@ def create_dataset_job(
 
                 with archive.open(info, "r") as src:
                     content = src.read()
-                    extracted_images.append((img_name, content))
+                    extracted_images.append((img_name, content, original_stem, safe_path))
 
                 if len(extracted_images) > settings.max_dataset_images:
                     raise ValueError(f"Dataset exceeds limit of {settings.max_dataset_images} images.")
     else:
-        # Multiple or single image files
+        # Multiple or single uploaded files
         seen_names: set[str] = set()
         for filename, content in files_data:
-            ext = Path(filename).suffix.lower()
+            safe_p = Path(filename)
+            ext = safe_p.suffix.lower()
+
+            if ext == ".txt":
+                if safe_p.name.lower() == "classes.txt":
+                    try:
+                        classes_text = content.decode("utf-8", errors="ignore")
+                        custom_class_map = {
+                            idx: cname.strip()
+                            for idx, cname in enumerate(classes_text.splitlines())
+                            if cname.strip()
+                        }
+                    except Exception:
+                        pass
+                    continue
+
+                try:
+                    lbl_text = content.decode("utf-8", errors="ignore")
+                    extracted_labels[safe_p.as_posix().casefold()] = lbl_text
+                    extracted_labels[safe_p.stem.casefold()] = lbl_text
+                except Exception:
+                    pass
+                continue
+
             if ext not in ALLOWED_IMAGE_EXTENSIONS:
                 continue
 
@@ -691,14 +951,15 @@ def create_dataset_job(
                     f"Image '{filename}' exceeds {settings.max_dataset_image_bytes // (1024 * 1024)} MB limit"
                 )
 
-            img_name = Path(filename).name
+            img_name = safe_p.name
+            original_stem = safe_p.stem
             counter = 1
-            base_stem = Path(filename).stem
+            base_stem = safe_p.stem
             while img_name.lower() in seen_names:
                 img_name = f"{base_stem}_{counter}{ext}"
                 counter += 1
             seen_names.add(img_name.lower())
-            extracted_images.append((img_name, content))
+            extracted_images.append((img_name, content, original_stem, safe_p))
 
     if not extracted_images:
         raise ValueError("No supported images found (JPG, PNG, or WebP).")
@@ -722,24 +983,33 @@ def create_dataset_job(
     total_annotations_count = 0
     saved_images_count = 0
 
-    for index, (img_name, img_bytes) in enumerate(extracted_images):
+    for index, (img_name, img_bytes, original_stem, orig_path) in enumerate(extracted_images):
         dest_path = images_dir / img_name
         dest_path.write_bytes(img_bytes)
 
-        # Get dimensions
+        # Get image dimensions
         try:
             with PILImage.open(io.BytesIO(img_bytes)) as pil_img:
                 width, height = pil_img.size
         except Exception:
             width, height = 640, 640
 
-        # Run YOLO ONNX inference
-        try:
-            prediction = predict_image(img_bytes, img_name)
-            detections = prediction.get("detections", [])
-        except Exception as exc:
-            logger.warning("Prediction failed for image %s: %s", img_name, exc)
-            detections = []
+        # Find existing label and parse annotations without running any model
+        raw_label = _find_matching_label(
+            img_name=img_name,
+            original_stem=original_stem,
+            safe_path=orig_path,
+            extracted_labels=extracted_labels,
+        )
+        if raw_label:
+            parsed_annotations = _parse_yolo_label_content(
+                label_text=raw_label,
+                image_width=width,
+                image_height=height,
+                class_map=custom_class_map,
+            )
+        else:
+            parsed_annotations = []
 
         rel_path = f"images/{img_name}"
         dataset_image = DatasetImage(
@@ -754,34 +1024,17 @@ def create_dataset_job(
         db.add(dataset_image)
         db.flush()
 
-        for det in detections:
-            try:
-                x1, y1, x2, y2 = (float(v) for v in det["bbox"])
-                class_id = int(det["class_id"])
-                class_name = str(det.get("class_name", ID_TO_CLASS.get(class_id, "D00")))
-                conf = float(det.get("confidence", 0.0))
-            except (KeyError, TypeError, ValueError):
-                continue
-
-            # Clamp coordinates
-            x1 = max(0.0, min(x1, float(width)))
-            y1 = max(0.0, min(y1, float(height)))
-            x2 = max(0.0, min(x2, float(width)))
-            y2 = max(0.0, min(y2, float(height)))
-
-            if x2 <= x1 or y2 <= y1:
-                continue
-
+        for ann_item in parsed_annotations:
             annotation = Annotation(
                 image_id=dataset_image.id,
-                class_id=class_id,
-                class_name=class_name,
-                x_min=round(x1, 2),
-                y_min=round(y1, 2),
-                x_max=round(x2, 2),
-                y_max=round(y2, 2),
-                confidence=round(conf, 4),
-                is_prediction=True,
+                class_id=ann_item["class_id"],
+                class_name=ann_item["class_name"],
+                x_min=ann_item["x_min"],
+                y_min=ann_item["y_min"],
+                x_max=ann_item["x_max"],
+                y_max=ann_item["y_max"],
+                confidence=ann_item["confidence"],
+                is_prediction=False,
                 is_modified=False,
             )
             db.add(annotation)

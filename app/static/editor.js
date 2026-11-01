@@ -895,8 +895,8 @@
     const loadMsg = $("editor-loading-msg");
 
     if (overlay) overlay.classList.remove("hidden");
-    if (loadTitle) loadTitle.textContent = "Uploading & predicting…";
-    if (loadMsg) loadMsg.textContent = "Running YOLO ONNX on each image. This may take a while for large datasets.";
+    if (loadTitle) loadTitle.textContent = "Uploading & importing…";
+    if (loadMsg) loadMsg.textContent = "Importing dataset images and annotations into canvas.";
 
     const formData = new FormData();
     let primaryName = "";
@@ -938,11 +938,11 @@
 
     if (overlay) overlay.classList.remove("hidden");
     if (loadTitle) loadTitle.textContent = "Loading Sample Road Dataset…";
-    if (loadMsg) loadMsg.textContent = "Downloading sample dataset and running YOLO ONNX predictions.";
+    if (loadMsg) loadMsg.textContent = "Importing sample road dataset into canvas.";
 
     try {
       // Download sample dataset ZIP
-      const zipRes = await fetch("/sample-dataset");
+      const zipRes = await fetch("/sample-dataset?t=" + Date.now(), { cache: "no-store" });
       if (!zipRes.ok) throw new Error("Could not download sample dataset");
       const zipBlob = await zipRes.blob();
       const zipFile = new File([zipBlob], "sample-road-dataset.zip", { type: "application/zip" });
@@ -1046,6 +1046,23 @@
     const reviewBtn = document.querySelector("#zip-review-button");
     if (reviewBtn) {
       reviewBtn.addEventListener("click", async () => {
+        // If labeling already created a canvas job, load it directly
+        // — no model re-run needed.
+        if (window.labeledJobId) {
+          const overlay = $("editor-loading-overlay");
+          const loadTitle = $("editor-loading-title");
+          const loadMsg = $("editor-loading-msg");
+          if (overlay) overlay.classList.remove("hidden");
+          if (loadTitle) loadTitle.textContent = "Loading Labeled Dataset…";
+          if (loadMsg) loadMsg.textContent = "Opening pre-labeled results in canvas editor.";
+          try {
+            await loadJob(window.labeledJobId);
+          } finally {
+            if (overlay) overlay.classList.add("hidden");
+          }
+          return;
+        }
+        // Fallback: upload and create a new job (runs inference)
         const fileInput = document.querySelector("#zip-file-input");
         const file = fileInput && fileInput.files[0];
         if (!file) return;
