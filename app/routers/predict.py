@@ -11,7 +11,7 @@ router = APIRouter()
 logger = get_logger(__name__)
 
 
-@router.post("/predict", status_code=200)
+@router.post("", status_code=200)
 async def predict(
     file: UploadFile = File(...),
     client: ApiClient = Depends(get_current_client),

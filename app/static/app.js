@@ -94,6 +94,13 @@ function setMessage(el, message = "", type = "") {
 }
 
 function getColor(className, classId = 0) {
+  if (window.AnnotationWizardModels) {
+    const activeModel = window.AnnotationWizardModels.getActiveModel();
+    if (activeModel) {
+      const c = window.AnnotationWizardModels.getClassColor(activeModel, className);
+      if (c) return c;
+    }
+  }
   return classColors[className] || colors[classId % colors.length];
 }
 
@@ -441,7 +448,8 @@ async function analyze() {
   elements.analyze.textContent = "Analyzing…";
   elements.reportState.textContent = "Processing";
   elements.reportState.dataset.status = "idle";
-  setMessage(elements.formMessage, "Running road-damage detection…");
+  const curModel = window.AnnotationWizardModels ? window.AnnotationWizardModels.getActiveModel() : null;
+  setMessage(elements.formMessage, `Running ${curModel ? curModel.name : "model"} inference…`);
   const formData = new FormData();
   formData.append("file", selectedFile);
 
@@ -816,7 +824,93 @@ async function initWorkspaceSession() {
   }
 }
 
+
+// ─── 17b. Model Configuration & UI ───
+function initModelUI() {
+  if (!window.AnnotationWizardModels) return;
+  const model = window.AnnotationWizardModels.getActiveModel();
+  if (!model) return;
+
+  const sidebarName = document.querySelector("#sidebar-model-name");
+  const sidebarTask = document.querySelector("#sidebar-model-task");
+  const sidebarArch = document.querySelector("#sidebar-model-arch");
+  const topbarTitle = document.querySelector("#topbar-model-title");
+  const batchModelName = document.querySelector("#batch-active-model-name");
+  const sampleDesc = document.querySelector("#sample-dataset-desc");
+
+  if (sidebarName) sidebarName.textContent = model.name;
+  if (sidebarTask) sidebarTask.textContent = model.task;
+  if (sidebarArch) sidebarArch.textContent = model.architecture || "YOLOv8";
+  if (topbarTitle) topbarTitle.textContent = `Model: ${model.name}`;
+  if (batchModelName) batchModelName.textContent = `Model: ${model.name}`;
+  if (sampleDesc && model.sampleDataset) sampleDesc.textContent = model.sampleDataset.description;
+
+  // Populate model specifications modal
+  const modalTask = document.querySelector("#modal-task-badge");
+  const modalName = document.querySelector("#modal-model-name");
+  const modalDesc = document.querySelector("#modal-model-desc");
+  const modalArch = document.querySelector("#modal-model-arch");
+  const modalExport = document.querySelector("#modal-model-export");
+  const classesList = document.querySelector("#modal-classes-list");
+
+  if (modalTask) modalTask.textContent = model.task;
+  if (modalName) modalName.textContent = model.name;
+  if (modalDesc) modalDesc.textContent = model.description;
+  if (modalArch) modalArch.textContent = model.architecture || "YOLOv8 ONNX";
+  if (modalExport) modalExport.textContent = model.exportFormat || "YOLO format";
+
+  if (classesList && model.classes) {
+    classesList.innerHTML = "";
+    model.classes.forEach((c) => {
+      const chip = document.createElement("span");
+      chip.className = "modal-class-pill";
+      chip.innerHTML = `<span class="class-dot" style="background:${c.color}"></span><strong>${c.code}</strong> ${c.name}`;
+      classesList.appendChild(chip);
+    });
+  }
+
+  // Update Legend in Single Scan if present
+  const legend = document.querySelector("#assessment-legend");
+  if (legend && model.classes) {
+    legend.innerHTML = "";
+    model.classes.forEach((c) => {
+      const span = document.createElement("span");
+      span.innerHTML = `<i class="legend-swatch" style="background:${c.color}"></i>${c.code}`;
+      legend.appendChild(span);
+    });
+  }
+}
+
+const openModelModalBtn = document.querySelector("#open-model-modal-btn");
+const closeModelModalBtn = document.querySelector("#close-model-modal-btn");
+const confirmModelBtn = document.querySelector("#confirm-model-btn");
+const modelDetailsModal = document.querySelector("#model-details-modal");
+
+if (openModelModalBtn) {
+  openModelModalBtn.addEventListener("click", () => {
+    if (modelDetailsModal) {
+      modelDetailsModal.classList.remove("hidden");
+      modelDetailsModal.style.display = "flex";
+    }
+  });
+}
+
+function dismissModelModal() {
+  if (modelDetailsModal) {
+    modelDetailsModal.classList.add("hidden");
+    modelDetailsModal.style.display = "none";
+  }
+}
+
+if (closeModelModalBtn) closeModelModalBtn.addEventListener("click", dismissModelModal);
+if (confirmModelBtn) confirmModelBtn.addEventListener("click", dismissModelModal);
+
+window.addEventListener("annotationWizard:modelChanged", () => {
+  initModelUI();
+});
+
 // ─── 18. Boot ───
+initModelUI();
 checkHealth();
 setInterval(checkHealth, 30000);
 renderActivityList();

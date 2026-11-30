@@ -5,15 +5,54 @@
   "use strict";
 
   // ─── Class Config ────────────────────────────────────────────────
-  const CLASS_CONFIG = {
-    D00: { id: 0, color: "#ef4444", label: "Longitudinal" },
-    D10: { id: 1, color: "#f59e0b", label: "Transverse" },
-    D20: { id: 2, color: "#3b82f6", label: "Alligator" },
-    D40: { id: 3, color: "#14b8a6", label: "Pothole" },
-  };
+  // Dynamically load class config from active model or fallback to road damage classes
+  const CLASS_CONFIG = {};
+  const activeModel = window.AnnotationWizardModels ? window.AnnotationWizardModels.getActiveModel() : null;
+  if (activeModel && activeModel.classes && activeModel.classes.length > 0) {
+    activeModel.classes.forEach(c => {
+      CLASS_CONFIG[c.code] = { id: c.id, color: c.color, label: c.shortLabel || c.name };
+    });
+  } else {
+    CLASS_CONFIG.D00 = { id: 0, color: "#ef4444", label: "Longitudinal" };
+    CLASS_CONFIG.D10 = { id: 1, color: "#f59e0b", label: "Transverse" };
+    CLASS_CONFIG.D20 = { id: 2, color: "#3b82f6", label: "Alligator" };
+    CLASS_CONFIG.D40 = { id: 3, color: "#14b8a6", label: "Pothole" };
+  }
+
   const CLASS_BY_ID = {};
   for (const [name, cfg] of Object.entries(CLASS_CONFIG)) {
     CLASS_BY_ID[cfg.id] = { name, ...cfg };
+  }
+
+  // Render class buttons in properties panel based on active model classes
+  function renderClassButtons() {
+    const container = document.getElementById("prop-class-options");
+    if (!container) return;
+    container.innerHTML = "";
+    Object.entries(CLASS_CONFIG).forEach(([code, cfg]) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `class-card-btn ${code.toLowerCase()}`;
+      btn.dataset.class = code;
+      btn.dataset.cid = cfg.id;
+      btn.innerHTML = `
+        <span class="class-dot" style="background:${cfg.color}"></span>
+        <div class="class-text">
+          <strong>${code}</strong>
+          <span>${cfg.label}</span>
+        </div>
+      `;
+      btn.addEventListener("click", () => {
+        changeSelectedBoxClass(code);
+      });
+      container.appendChild(btn);
+    });
+
+    const hint = document.getElementById("prop-class-hint");
+    const count = Object.keys(CLASS_CONFIG).length;
+    if (hint) {
+      hint.textContent = count > 1 ? `Press 1-${count} to switch class.` : "";
+    }
   }
 
   // ─── Canvas State ────────────────────────────────────────────────
@@ -627,6 +666,8 @@
     }
 
     // Highlight active class button
+    renderClassButtons();
+    // Existing static click bindings fallback
     document.querySelectorAll(".class-card-btn").forEach(btn => {
       btn.classList.toggle("active", btn.dataset.class === box.class_name);
     });
@@ -1100,10 +1141,14 @@
       case "Delete": case "Backspace":
         if (state.selectedBoxIdx >= 0) deleteSelectedBox();
         break;
-      case "1": changeSelectedBoxClass("D00"); break;
-      case "2": changeSelectedBoxClass("D10"); break;
-      case "3": changeSelectedBoxClass("D20"); break;
-      case "4": changeSelectedBoxClass("D40"); break;
+      case "1": case "2": case "3": case "4": case "5": case "6": case "7": case "8": case "9": {
+        const classCodes = Object.keys(CLASS_CONFIG);
+        const idx = parseInt(e.key, 10) - 1;
+        if (idx >= 0 && idx < classCodes.length) {
+          changeSelectedBoxClass(classCodes[idx]);
+        }
+        break;
+      }
       case "ArrowLeft": case "[":
         if (state.currentIndex > 0) loadImageByOriginalIndex(state.currentIndex - 1);
         break;
@@ -1190,6 +1235,8 @@
     });
 
     // Properties panel - class selection
+    renderClassButtons();
+    // Existing static click bindings fallback
     document.querySelectorAll(".class-card-btn").forEach(btn => {
       btn.addEventListener("click", () => {
         changeSelectedBoxClass(btn.dataset.class);

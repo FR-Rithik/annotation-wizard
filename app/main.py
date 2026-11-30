@@ -45,8 +45,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title=settings.app_name,
-    description="Automatically generate dataset annotations from uploaded images.",
+    title="Annotation Wizard API",
+    description="AI-powered dataset annotation platform.",
     version="0.1.0",
     lifespan=lifespan,
 )
@@ -59,7 +59,7 @@ app.include_router(
     tags=["Datasets"],
 )
 app.include_router(images.router, prefix="/images", tags=["Images"])
-app.include_router(predict.router, prefix="", tags=["Prediction"])
+app.include_router(predict.router, prefix="/predict", tags=["Prediction"])
 
 app.add_exception_handler(404, not_found_handler)
 app.add_exception_handler(500, internal_error_handler)

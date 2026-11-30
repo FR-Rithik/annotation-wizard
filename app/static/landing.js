@@ -42,28 +42,36 @@
     );
   }
 
-  // try demo access button
-
-  console.log("demoBtn", demoBtn);
-  let demoKey = false;
-  if (demoBtn) {
-    console.log("hello there");
-    demoBtn.addEventListener("click", async (e) => {
-      // e.preventDefault();
-      const response = await fetch("/auth/demo-api-key", {
-        method: "POST"
-      });
+  // Helper: Fetch Demo API Key
+  async function fetchDemoKey() {
+    let submittingDemo = false;
+    try {
+      if (demoBtn) demoBtn.disabled = true;
+      const response = await fetch("/auth/demo-api-key", { method: "POST" });
       if (response.ok) {
         const data = await response.json();
-        apiKeyInput.value = data.demo_key;
-        demoKey = true;
-        console.log(response);
+        if (data.demo_key && apiKeyInput && apiKeyForm) {
+          apiKeyInput.value = data.demo_key;
+          apiKeyForm.requestSubmit();
+          submittingDemo = true;
+        } else {
+          showLoginMessage("The demo workspace is currently unavailable.", "error");
+        }
+      } else {
+        showLoginMessage("The demo workspace is currently unavailable.", "error");
       }
-      // document.querySelector("#login-panel").scrollIntoView({ behavior: "smooth" });
-    });
+    } catch (err) {
+      showLoginMessage("Could not open the demo workspace. Please try again.", "error");
+    } finally {
+      if (demoBtn && !submittingDemo) demoBtn.disabled = false;
+    }
   }
-  if (demoKey && apiKeyInput) {
-    apiKeyInput.value = "demo-key";
+
+  if (demoBtn) {
+    demoBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      fetchDemoKey();
+    });
   }
 
   // Pre-fill existing session key if available
@@ -71,6 +79,36 @@
   if (existingKey && apiKeyInput) {
     apiKeyInput.value = existingKey;
   }
+
+  // ─── Model Selection Flow ───
+  const modelButtons = document.querySelectorAll(".use-model-btn");
+  modelButtons.forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      const modelId = btn.getAttribute("data-model-id") || "road-damage-yolo";
+      if (window.AnnotationWizardModels) {
+        window.AnnotationWizardModels.setActiveModel(modelId);
+      }
+
+      const activeKey = sessionStorage.getItem(STORAGE_KEY);
+      if (activeKey) {
+        // Already authenticated, navigate directly into workspace
+        e.preventDefault();
+        window.location.href = "/workspace";
+      } else {
+        // Not authenticated yet, scroll to login panel
+        e.preventDefault();
+        const loginPanel = document.querySelector("#login-panel");
+        if (loginPanel) {
+          loginPanel.scrollIntoView({ behavior: "smooth" });
+          showLoginMessage(
+            "Selected model: Road Damage Detection. Enter your API key or try the demo workspace.",
+            "success"
+          );
+          apiKeyInput && apiKeyInput.focus();
+        }
+      }
+    });
+  });
 
   // ─── 1. Password Visibility Toggle ───
   if (toggleVisibilityBtn && apiKeyInput) {
@@ -147,8 +185,9 @@
 
       // Loading state
       verifyBtn.disabled = true;
+      if (demoBtn) demoBtn.disabled = true;
       loginSpinner.classList.remove("hidden");
-      btnText.textContent = "Verifying key…";
+      btnText.textContent = "Verifying credentials…";
 
       try {
         const response = await fetch("/auth/me", {
@@ -161,21 +200,19 @@
 
         if (response.ok) {
           const clientData = await response.json();
-          // Store key in sessionStorage for this browser tab
           sessionStorage.setItem(STORAGE_KEY, rawKey);
           sessionStorage.removeItem("aw-guide-dismissed");
           sessionStorage.setItem("aw-show-welcome-modal", "true");
 
           const clientName = clientData && clientData.name ? clientData.name : "client";
           showLoginMessage(
-            `Key verified for ${clientName}! Redirecting to workspace…`,
+            `Key verified for ${clientName}! Entering workspace…`,
             "success"
           );
 
-          // Brief delay so user sees confirmed success before navigating
           setTimeout(() => {
             window.location.href = "/workspace";
-          }, 600);
+          }, 1000);
           return;
         }
 
@@ -197,8 +234,9 @@
         );
       } finally {
         verifyBtn.disabled = false;
+        if (demoBtn) demoBtn.disabled = false;
         loginSpinner.classList.add("hidden");
-        btnText.textContent = "Verify key and continue";
+        btnText.textContent = "Verify & Enter Workspace";
       }
     });
   }
@@ -297,7 +335,7 @@
 
         if (response.status === 201) {
           showRequestFeedback(
-            "Thank you! Your access request has been submitted successfully. The project owner will review it shortly.",
+            "Thank you! Your access request has been submitted successfully. The team will review your application.",
             "success"
           );
           accessForm.reset();
@@ -314,9 +352,8 @@
       } finally {
         submitRequestBtn.disabled = false;
         requestSpinner.classList.add("hidden");
-        requestBtnText.textContent = "Submit Access Request";
+        requestBtnText.textContent = "Submit Request";
       }
     });
   }
 })();
-

@@ -6,11 +6,11 @@ class Settings(BaseSettings):
     app_name: str = "road-damage-api"
     debug: bool = False
 
-    postgres_user: str = "road_user"
-    postgres_password: str = "road_pass"
-    postgres_db: str = "road_db"
-    postgres_host: str = "db"
-    postgres_port: int = 5432
+    postgres_user: str 
+    postgres_password: str 
+    postgres_db: str 
+    postgres_host: str 
+    postgres_port: int 
 
     admin_api_key: str
     demo_api_key: str
@@ -37,8 +37,13 @@ class Settings(BaseSettings):
     @field_validator("debug", mode="before")
     @classmethod
     def parse_debug_mode(cls, value: object) -> object:
-        """Treat common deployment mode labels as a disabled debug flag."""
-        if isinstance(value, str) and value.lower() in {"release", "production"}:
+        """Treat deployment and warning-level labels as a disabled debug flag."""
+        if isinstance(value, str) and value.strip().lower() in {
+            "release",
+            "production",
+            "warn",
+            "warning",
+        }:
             return False
         return value
 
