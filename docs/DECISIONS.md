@@ -1,0 +1,10 @@
+# Architecture & Implementation Decisions
+
+This log records clarifications and choices made during implementation where `docs/SPEC.md` and `docs/diagrams.md` allow defaults or need disambiguation.
+
+| ID | Date | Topic | Question / Ambiguity | Decision |
+|---|---|---|---|---|
+| DEC-001 | 2026-12-02 | Spec & Diagram location | `AGENTS.md` references `docs/SPEC.md` and `docs/diagrams.md`, while the initial workspace had `Annotation Wizard Technical Documentation (1).docx` and `diagrams.md` at the root. | Exported the `.docx` specification text to `docs/SPEC.md` and copied `diagrams.md` to `docs/diagrams.md` so all references resolve cleanly. |
+| DEC-002 | 2026-12-02 | Road-damage port | `AGENTS.md` asks to port inference logic from an existing road-damage app if present. The reference repo `road-damage-api-main` is external to this workspace. | Port only the `best.onnx` model, `CLASS_NAMES` (`D00`, `D10`, `D20`, `D40`), dual YOLOv8 output decoding (`Nx6` embedded NMS + raw YOLOv8 with class-aware NMS), and sample fixtures into `yolo_detection`; do not copy old routes or UI. |
+| DEC-003 | 2026-12-02 | `Adapter.load` & `ModelSession` | `SPEC.md` §5.2 shows `load(artifact_path, label_map, config)` while §5.4 notes text models may also need `tokenizer.json` alongside `model.onnx`. | Allow `load(artifact_path, label_map, config)` to accept `artifact_path` as the primary `.onnx` path (or directory/sibling lookup for `tokenizer.json` via `tokenizer_path` in `config` or sibling `tokenizer.json` in the same folder, still strictly within the given path's directory without DB/network access). |
+| DEC-004 | 2026-12-02 | `validate_upload` / `ingest` input | `SPEC.md` §5.2 uses `UploadFile` in the signature, while §6.1 says Stage 2 (input processing) runs in the **Worker** from the stored upload on `StorageBackend`. | In the contract, `validate_upload` and `ingest` accept a local file path (`Path`) or binary stream (`BinaryIO`) opened by the caller (API or Worker via `StorageBackend`), keeping adapters completely decoupled from FastAPI `UploadFile` and `StorageBackend`. |
