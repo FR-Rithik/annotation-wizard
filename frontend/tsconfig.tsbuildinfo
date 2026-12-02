@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/api/client.ts","./src/components/predictionviewer.tsx"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/api/client.ts","./src/components/adminconsole.tsx","./src/components/boxeditor.tsx","./src/components/labeltable.tsx","./src/components/predictionviewer.tsx"],"version":"5.9.3"}

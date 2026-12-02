@@ -6,13 +6,14 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, Query, status
+from fastapi import APIRouter, Depends, Header, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.adapters.base import TaskType
 from app.api.deps import get_current_user
+from app.core.config import Settings, get_settings
 from app.core.contracts import (
     DEFAULT_PAGE_LIMIT,
     MAX_PAGE_LIMIT,
@@ -36,6 +37,7 @@ from app.db.models import (
     User,
 )
 from app.db.session import get_db
+from app.services.audit import record_audit
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -134,10 +136,27 @@ def _get_owned_run(db: Session, run_id: uuid.UUID, owner_id: uuid.UUID) -> Run:
 @router.post("", response_model=RunOut, status_code=status.HTTP_202_ACCEPTED)
 def create_run(
     body: CreateRunRequest,
+    request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> RunOut:
+    if user.role == "demo":
+        active_count = len(
+            db.scalars(
+                select(Run.id).where(
+                    Run.owner_id == user.id,
+                    Run.status.in_([RunStatus.QUEUED.value, RunStatus.RUNNING.value]),
+                )
+            ).all()
+        )
+        if active_count >= settings.demo_max_active_runs:
+            raise AppError(
+                "demo_quota_exceeded",
+                f"Demo accounts are limited to {settings.demo_max_active_runs} active run(s)",
+                status.HTTP_429_TOO_MANY_REQUESTS,
+            )
     if idempotency_key:
         existing = db.scalar(
             select(Run).where(Run.owner_id == user.id, Run.idempotency_key == idempotency_key)
@@ -223,6 +242,16 @@ def create_run(
             created_at=now,
         )
     )
+    record_audit(
+        db,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="run.create",
+        entity_type="run",
+        entity_id=str(run.id),
+        request=request,
+        details={"dataset_id": str(ds.id), "model_version_id": str(mv.id)},
+    )
     db.commit()
     db.refresh(run)
     return _to_run_out(run, mv, model)
@@ -276,6 +305,12 @@ def get_run(
 @router.get("/{run_id}/items", response_model=CursorPage[RunItemOut])
 def list_run_items(
     run_id: uuid.UUID,
+    review_status: str | None = Query(default=None),
+    label: str | None = Query(default=None),
+    min_confidence: float | None = Query(default=None, ge=0.0, le=1.0),
+    edited: bool | None = Query(default=None),
+    search: str | None = Query(default=None),
+    sort: str = Query(default="ordinal", pattern="^(ordinal|confidence)$"),
     limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
     cursor: int = Query(default=0, ge=0),
     user: User = Depends(get_current_user),
@@ -288,12 +323,43 @@ def list_run_items(
         .where(RunItem.run_id == run.id)
         .options(selectinload(RunItem.dataset_item), selectinload(RunItem.annotations))
         .order_by(DatasetItem.ordinal.asc())
-        .offset(cursor)
-        .limit(limit + 1)
     )
-    rows = list(db.scalars(stmt).all())
-    has_more = len(rows) > limit
-    page_rows = rows[:limit]
+    all_rows = list(db.scalars(stmt).all())
+
+    search_lower = search.strip().lower() if search else None
+    filtered: list[RunItem] = []
+    for ri in all_rows:
+        if review_status and ri.review_status != review_status:
+            continue
+        if search_lower and search_lower not in (ri.dataset_item.text_content or "").lower():
+            continue
+        active_anns = [a for a in ri.annotations if a.status != "deleted"]
+        if label and not any((a.current or {}).get("label") == label for a in active_anns):
+            continue
+        if min_confidence is not None and not any(
+            a.confidence is not None and float(a.confidence) >= min_confidence for a in active_anns
+        ):
+            continue
+        if edited is not None:
+            has_edits = any(a.status in ("edited", "added", "deleted") for a in ri.annotations)
+            if has_edits != edited:
+                continue
+        filtered.append(ri)
+
+    if sort == "confidence":
+
+        def _min_conf(ri: RunItem) -> float:
+            confs = [
+                float(a.confidence)
+                for a in ri.annotations
+                if a.status != "deleted" and a.confidence is not None
+            ]
+            return min(confs) if confs else 1.0
+
+        filtered.sort(key=_min_conf)
+
+    page_rows = filtered[cursor : cursor + limit]
+    has_more = len(filtered) > cursor + limit
     items_out = [
         RunItemOut(
             id=str(ri.id),
@@ -386,3 +452,138 @@ def get_run_item(
             for ann in ri.annotations
         ],
     )
+
+
+class RunEventOut(BaseModel):
+    id: int
+    event_type: str
+    message: str
+    payload: dict[str, Any]
+    created_at: datetime
+
+
+@router.get("/{run_id}/events", response_model=list[RunEventOut])
+def list_run_events(
+    run_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[RunEventOut]:
+    run = _get_owned_run(db, run_id, user.id)
+    events = list(
+        db.scalars(select(RunEvent).where(RunEvent.run_id == run.id).order_by(RunEvent.id.asc())).all()
+    )
+    return [
+        RunEventOut(
+            id=ev.id,
+            event_type=ev.event_type,
+            message=ev.message,
+            payload=ev.payload,
+            created_at=ev.created_at,
+        )
+        for ev in events
+    ]
+
+
+@router.post("/{run_id}/cancel", response_model=RunOut)
+def cancel_run(
+    run_id: uuid.UUID,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RunOut:
+    run = _get_owned_run(db, run_id, user.id)
+    if run.status not in (RunStatus.QUEUED.value, RunStatus.RUNNING.value):
+        raise AppError(
+            "cannot_cancel",
+            f"Run in status '{run.status}' cannot be cancelled",
+            status.HTTP_409_CONFLICT,
+        )
+    now = datetime.now(UTC)
+    run.status = RunStatus.CANCELLED.value
+    run.finished_at = now
+    db.add(
+        RunEvent(
+            run_id=run.id,
+            event_type="cancelled",
+            message="Run cancelled by user.",
+            payload={},
+            created_at=now,
+        )
+    )
+    record_audit(
+        db,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="run.cancel",
+        entity_type="run",
+        entity_id=str(run.id),
+        request=request,
+    )
+    db.commit()
+    db.refresh(run)
+    mv = db.get(ModelVersion, run.model_version_id)
+    assert mv is not None
+    model = db.get(Model, mv.model_id)
+    assert model is not None
+    return _to_run_out(run, mv, model)
+
+
+@router.post("/{run_id}/retry-failed", response_model=RunOut)
+def retry_failed_items(
+    run_id: uuid.UUID,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RunOut:
+    run = _get_owned_run(db, run_id, user.id)
+    if run.status != RunStatus.COMPLETED_WITH_ERRORS.value:
+        raise AppError(
+            "cannot_retry",
+            f"Only 'completed_with_errors' runs can be retried (got '{run.status}')",
+            status.HTTP_409_CONFLICT,
+        )
+    failed_items = list(
+        db.scalars(
+            select(RunItem).where(
+                RunItem.run_id == run.id, RunItem.status == RunItemStatus.FAILED.value
+            )
+        ).all()
+    )
+    for ri in failed_items:
+        ri.status = RunItemStatus.PENDING.value
+        ri.error_message = None
+
+    now = datetime.now(UTC)
+    run.status = RunStatus.QUEUED.value
+    run.items_done = max(0, run.items_done - len(failed_items))
+    run.items_failed = 0
+    run.error_summary = None
+    run.claimed_by = None
+    run.finished_at = None
+    run.queued_at = now
+    db.add(
+        RunEvent(
+            run_id=run.id,
+            event_type="retried",
+            message=f"Requeued {len(failed_items)} failed item(s).",
+            payload={"retried_count": len(failed_items)},
+            created_at=now,
+        )
+    )
+    record_audit(
+        db,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="run.retry",
+        entity_type="run",
+        entity_id=str(run.id),
+        request=request,
+        details={"retried_count": len(failed_items)},
+    )
+    db.commit()
+    db.refresh(run)
+    mv = db.get(ModelVersion, run.model_version_id)
+    assert mv is not None
+    model = db.get(Model, mv.model_id)
+    assert model is not None
+    return _to_run_out(run, mv, model)

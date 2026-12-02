@@ -31,6 +31,7 @@ export interface Dataset {
   source_filename: string;
   item_count: number;
   size_bytes: number;
+  text_column: string | null;
   validation_report: Record<string, unknown> | null;
   created_at: string;
 }
@@ -53,18 +54,34 @@ export interface Run {
   };
 }
 
+export interface BBox {
+  x_min: number;
+  y_min: number;
+  x_max: number;
+  y_max: number;
+}
+
 export interface BBoxPayload {
   label_id: number;
   label: string;
-  box: { x_min: number; y_min: number; x_max: number; y_max: number };
+  box: BBox;
   score?: number;
 }
+
+export interface LabelPayload {
+  label_id: number;
+  label: string;
+  score?: number;
+  scores?: Record<string, number>;
+}
+
+export type AnnotationPayload = BBoxPayload & Partial<LabelPayload>;
 
 export interface Annotation {
   id: string;
   kind: string;
-  original: BBoxPayload | null;
-  current: BBoxPayload | null;
+  original: AnnotationPayload | null;
+  current: AnnotationPayload | null;
   status: string;
   confidence: number | null;
   updated_at: string;
@@ -81,7 +98,70 @@ export interface RunItem {
   metadata: Record<string, unknown>;
   file_url: string | null;
   thumb_url: string | null;
+  text_content: string | null;
   annotations: Annotation[];
+}
+
+export interface ExportRecord {
+  id: string;
+  run_id: string;
+  format: string;
+  scope: string;
+  include_files: boolean;
+  status: string;
+  file_sha256: string | null;
+  size_bytes: number | null;
+  item_count: number | null;
+  error_message: string | null;
+  created_at: string;
+}
+
+export interface AdminAdapter {
+  adapter_key: string;
+  task_type: string;
+  data_type: string;
+  annotation_kind: string;
+  export_formats: string[];
+  config_schema: Record<string, unknown>;
+}
+
+export interface AdminUser {
+  id: string;
+  email: string;
+  display_name: string;
+  role: string;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface AdminModelVersion {
+  id: string;
+  model_id: string;
+  version: string;
+  artifact_sha256: string;
+  label_map: Record<string, string>;
+  config: Record<string, unknown>;
+  status: string;
+  created_at: string;
+}
+
+export interface AdminModel {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  task_type: string;
+  adapter_key: string;
+  is_active: boolean;
+  versions: AdminModelVersion[];
+}
+
+export interface AdminStats {
+  users_count: number;
+  models_count: number;
+  datasets_count: number;
+  storage_bytes: number;
+  runs_by_status: Record<string, number>;
 }
 
 export interface CursorPage<T> {
@@ -119,9 +199,23 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const data = await res.json().catch(() => null);
   if (!res.ok) {
     const msg = data?.error?.message ?? `Request failed (${res.status})`;
-    throw new Error(msg);
+    const err = new Error(msg) as Error & { status?: number; code?: string };
+    err.status = res.status;
+    err.code = data?.error?.code;
+    throw err;
   }
   return data as T;
+}
+
+export interface RunItemFilters {
+  review_status?: string;
+  label?: string;
+  min_confidence?: number;
+  edited?: boolean;
+  search?: string;
+  sort?: "ordinal" | "confidence";
+  limit?: number;
+  cursor?: number;
 }
 
 export const api = {
@@ -139,14 +233,24 @@ export const api = {
   logout: () => apiFetch<void>("/auth/logout", { method: "POST" }),
   listModels: () => apiFetch<ModelInfo[]>("/models"),
   listDatasets: () => apiFetch<CursorPage<Dataset>>("/datasets"),
-  uploadDataset: (file: File, name?: string) => {
+  uploadDataset: (
+    file: File,
+    name?: string,
+    dataType: "image" | "text" = "image",
+    textColumn?: string
+  ) => {
     const fd = new FormData();
     fd.append("file", file);
     if (name) fd.append("name", name);
-    fd.append("data_type", "image");
+    fd.append("data_type", dataType);
+    if (textColumn) fd.append("text_column", textColumn);
     return apiFetch<Dataset>("/datasets", { method: "POST", body: fd });
   },
-  getDataset: (id: string) => apiFetch<Dataset>(`/datasets/${id}`),
+  patchDataset: (id: string, body: { name?: string; text_column?: string }) =>
+    apiFetch<Dataset>(`/datasets/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
   listRuns: () => apiFetch<CursorPage<Run>>("/runs"),
   createRun: (dataset_id: string, model_version_id: string) =>
     apiFetch<Run>("/runs", {
@@ -154,5 +258,114 @@ export const api = {
       body: JSON.stringify({ dataset_id, model_version_id, params: {} }),
     }),
   getRun: (id: string) => apiFetch<Run>(`/runs/${id}`),
-  listRunItems: (runId: string) => apiFetch<CursorPage<RunItem>>(`/runs/${runId}/items`),
+  cancelRun: (id: string) => apiFetch<Run>(`/runs/${id}/cancel`, { method: "POST" }),
+  retryFailed: (id: string) => apiFetch<Run>(`/runs/${id}/retry-failed`, { method: "POST" }),
+  listRunItems: (runId: string, filters: RunItemFilters = {}) => {
+    const qs = new URLSearchParams();
+    if (filters.review_status) qs.set("review_status", filters.review_status);
+    if (filters.label) qs.set("label", filters.label);
+    if (filters.min_confidence !== undefined)
+      qs.set("min_confidence", String(filters.min_confidence));
+    if (filters.edited !== undefined) qs.set("edited", String(filters.edited));
+    if (filters.search) qs.set("search", filters.search);
+    if (filters.sort) qs.set("sort", filters.sort);
+    if (filters.limit !== undefined) qs.set("limit", String(filters.limit));
+    if (filters.cursor !== undefined) qs.set("cursor", String(filters.cursor));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<CursorPage<RunItem>>(`/runs/${runId}/items${suffix}`);
+  },
+  getRunItem: (runId: string, itemId: string) =>
+    apiFetch<RunItem>(`/runs/${runId}/items/${itemId}`),
+  addAnnotation: (runId: string, itemId: string, current: BBoxPayload) =>
+    apiFetch<Annotation>(`/runs/${runId}/items/${itemId}/annotations`, {
+      method: "POST",
+      body: JSON.stringify({ kind: "bbox", current }),
+    }),
+  patchAnnotation: (
+    annotationId: string,
+    expected_updated_at: string,
+    current: BBoxPayload | LabelPayload
+  ) =>
+    apiFetch<Annotation>(`/annotations/${annotationId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ expected_updated_at, current }),
+    }),
+  bulkAccept: (runId: string, min_confidence: number) =>
+    apiFetch<{ accepted_count: number }>(`/runs/${runId}/bulk-accept`, {
+      method: "POST",
+      body: JSON.stringify({ min_confidence }),
+    }),
+  deleteAnnotation: (annotationId: string) =>
+    apiFetch<void>(`/annotations/${annotationId}`, { method: "DELETE" }),
+  resetAnnotation: (annotationId: string) =>
+    apiFetch<Annotation>(`/annotations/${annotationId}/reset`, { method: "POST" }),
+  resetItem: (runId: string, itemId: string) =>
+    apiFetch<void>(`/runs/${runId}/items/${itemId}/reset`, { method: "POST" }),
+  reviewItem: (runId: string, itemId: string, review_status: "reviewed" | "pending") =>
+    apiFetch<{ id: string; review_status: string }>(
+      `/runs/${runId}/items/${itemId}/review`,
+      { method: "POST", body: JSON.stringify({ review_status }) }
+    ),
+  markRunReviewed: (runId: string) =>
+    apiFetch<Run>(`/runs/${runId}/mark-reviewed`, { method: "POST" }),
+  createExport: (
+    runId: string,
+    format: string,
+    scope: string,
+    include_files: boolean
+  ) =>
+    apiFetch<ExportRecord>(`/runs/${runId}/exports`, {
+      method: "POST",
+      body: JSON.stringify({ format, scope, include_files }),
+    }),
+  listExports: (runId: string) => apiFetch<ExportRecord[]>(`/runs/${runId}/exports`),
+  exportDownloadUrl: (exportId: string) => `/api/v1/exports/${exportId}/download`,
+
+  // Admin
+  adminAdapters: () => apiFetch<AdminAdapter[]>("/admin/adapters"),
+  adminModels: () => apiFetch<AdminModel[]>("/admin/models"),
+  adminCreateModel: (body: {
+    slug: string;
+    name: string;
+    description: string;
+    task_type: string;
+    adapter_key: string;
+  }) => apiFetch<AdminModel>("/admin/models", { method: "POST", body: JSON.stringify(body) }),
+  adminUploadVersion: (
+    modelId: string,
+    version: string,
+    labelMapJson: string,
+    configJson: string,
+    file: File,
+    tokenizer?: File
+  ) => {
+    const fd = new FormData();
+    fd.append("version", version);
+    fd.append("label_map", labelMapJson);
+    fd.append("config", configJson);
+    fd.append("file", file);
+    if (tokenizer) fd.append("tokenizer", tokenizer);
+    return apiFetch<AdminModelVersion>(`/admin/models/${modelId}/versions`, {
+      method: "POST",
+      body: fd,
+    });
+  },
+  adminActivateVersion: (versionId: string) =>
+    apiFetch<AdminModelVersion>(`/admin/model-versions/${versionId}/activate`, { method: "POST" }),
+  adminRetireVersion: (versionId: string) =>
+    apiFetch<AdminModelVersion>(`/admin/model-versions/${versionId}/retire`, { method: "POST" }),
+  adminUsers: () => apiFetch<AdminUser[]>("/admin/users"),
+  adminCreateUser: (body: {
+    email: string;
+    password: string;
+    display_name: string;
+    role: string;
+  }) => apiFetch<AdminUser>("/admin/users", { method: "POST", body: JSON.stringify(body) }),
+  adminPatchUser: (userId: string, body: { role?: string; is_active?: boolean }) =>
+    apiFetch<AdminUser>(`/admin/users/${userId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  adminRuns: () => apiFetch<CursorPage<Run>>("/admin/runs"),
+  adminStats: () => apiFetch<AdminStats>("/admin/stats"),
 };

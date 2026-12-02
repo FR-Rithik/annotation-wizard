@@ -10,6 +10,7 @@ from fastapi import Cookie, Depends, Header, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.contracts import UserRole
 from app.core.errors import AppError
 from app.core.logging import user_id_var
 from app.core.security import create_session_token, decode_session_token
@@ -86,3 +87,26 @@ def require_csrf_optional(
 ) -> None:
     """Placeholder dependency to surface X-CSRF-Token in OpenAPI."""
     _ = (request, settings, x_csrf_token)
+
+
+def require_admin(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
+    if user.role != UserRole.ADMIN.value:
+        from app.services.audit import record_audit
+
+        record_audit(
+            db,
+            actor_id=user.id,
+            actor_role=user.role,
+            action="access.denied",
+            entity_type="admin_route",
+            entity_id=request.url.path,
+            outcome="denied",
+            request=request,
+        )
+        db.commit()
+        raise AppError("forbidden", "Admin privileges required", status.HTTP_403_FORBIDDEN)
+    return user

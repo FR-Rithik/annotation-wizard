@@ -275,8 +275,8 @@ class Annotation(Base):
         UUID(as_uuid=True), ForeignKey("run_items.id", ondelete="CASCADE"), nullable=False
     )
     kind: Mapped[str] = mapped_column(Text, nullable=False)
-    original: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
-    current: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    original: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    current: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="unchanged")
     confidence: Mapped[float | None] = mapped_column(Numeric(6, 5), nullable=True)
     schema_version: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=1)

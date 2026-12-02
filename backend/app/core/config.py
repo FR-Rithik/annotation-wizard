@@ -47,10 +47,13 @@ class Settings(BaseSettings):
     max_item_failure_rate: float = 0.5
     min_items_for_failure_rate: int = 10
 
-    # Retention (SPEC.md §12.2)
+    # Retention & demo quotas (SPEC.md §10.2 & §12.2)
     dataset_ttl_days: int = 30
     export_ttl_days: int = 30
     demo_ttl_hours: int = 24
+    demo_max_images: int = 20
+    demo_max_rows: int = 100
+    demo_max_active_runs: int = 1
 
     # Bootstrap admin
     bootstrap_admin_email: str | None = Field(default=None)

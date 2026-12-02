@@ -1,0 +1,12 @@
+{
+  "model": {
+    "vocab": {
+      "[UNK]": 1,
+      "good": 10,
+      "great": 12,
+      "bad": 2,
+      "terrible": 0,
+      "ok": 5
+    }
+  }
+}

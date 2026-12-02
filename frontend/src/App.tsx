@@ -1,9 +1,20 @@
 import { FormEvent, useEffect, useState } from "react";
-import { api, type Dataset, type ModelInfo, type Run, type RunItem, type User } from "./api/client";
-import { PredictionViewer } from "./components/PredictionViewer";
+import {
+  api,
+  type Dataset,
+  type ExportRecord,
+  type ModelInfo,
+  type Run,
+  type RunItem,
+  type User,
+} from "./api/client";
+import { AdminConsole } from "./components/AdminConsole";
+import { BoxEditor } from "./components/BoxEditor";
+import { LabelTable } from "./components/LabelTable";
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
+  const [viewMode, setViewMode] = useState<"workspace" | "admin">("workspace");
   const [loadingAuth, setLoadingAuth] = useState(true);
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
@@ -16,6 +27,8 @@ export default function App() {
   const [runs, setRuns] = useState<Run[]>([]);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [uploadDataType, setUploadDataType] = useState<"image" | "text">("image");
+  const [textColumnInput, setTextColumnInput] = useState("");
   const [datasetName, setDatasetName] = useState("");
   const [selectedDatasetId, setSelectedDatasetId] = useState("");
   const [selectedVersionId, setSelectedVersionId] = useState("");
@@ -23,6 +36,18 @@ export default function App() {
   const [activeRun, setActiveRun] = useState<Run | null>(null);
   const [runItems, setRunItems] = useState<RunItem[]>([]);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+
+  // Filters
+  const [filterReviewStatus, setFilterReviewStatus] = useState<string>("");
+  const [filterEdited, setFilterEdited] = useState<string>("");
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [sortOrder, setSortOrder] = useState<"ordinal" | "confidence">("ordinal");
+
+  // Exports
+  const [exportsList, setExportsList] = useState<ExportRecord[]>([]);
+  const [exportFormat, setExportFormat] = useState("yolo");
+  const [exportScope, setExportScope] = useState("all");
+  const [includeFiles, setIncludeFiles] = useState(false);
 
   useEffect(() => {
     api
@@ -46,35 +71,64 @@ export default function App() {
     }
   };
 
+  const loadRunWorkspace = async (run: Run) => {
+    setActiveRun(run);
+    const isText = run.model_version.task_type === "text_classification";
+    setExportFormat(isText ? "csv" : "yolo");
+    const [itemsRes, expRes] = await Promise.all([
+      api.listRunItems(run.id, {
+        review_status: filterReviewStatus || undefined,
+        edited: filterEdited === "" ? undefined : filterEdited === "true",
+        search: searchQuery || undefined,
+        sort: sortOrder,
+      }),
+      api.listExports(run.id),
+    ]);
+    setRunItems(itemsRes.items);
+    setExportsList(expRes);
+    if (itemsRes.items[0] && !itemsRes.items.some((i) => i.id === selectedItemId)) {
+      setSelectedItemId(itemsRes.items[0].id);
+    }
+  };
+
   useEffect(() => {
     if (user) {
       refreshData().catch((e: Error) => setError(e.message));
     }
   }, [user]);
 
-  // Poll validating datasets and active runs
+  useEffect(() => {
+    if (activeRun) {
+      loadRunWorkspace(activeRun).catch((e: Error) => setError(e.message));
+    }
+  }, [filterReviewStatus, filterEdited, searchQuery, sortOrder]);
+
   useEffect(() => {
     if (!user) return;
     const hasPendingDataset = datasets.some((d) => d.status === "validating");
     const hasPendingRun = runs.some((r) => r.status === "queued" || r.status === "running");
-    if (!hasPendingDataset && !hasPendingRun) return;
+    const hasPendingExport = exportsList.some((x) => x.status === "queued" || x.status === "running");
+    if (!hasPendingDataset && !hasPendingRun && !hasPendingExport) return;
 
     const timer = window.setInterval(() => {
       refreshData().catch(() => {});
-      if (activeRun && (activeRun.status === "queued" || activeRun.status === "running")) {
+      if (activeRun) {
         api.getRun(activeRun.id).then((updated) => {
           setActiveRun(updated);
-          if (updated.status === "completed" || updated.status === "completed_with_errors") {
-            api.listRunItems(updated.id).then((res) => {
-              setRunItems(res.items);
-              if (res.items[0]) setSelectedItemId(res.items[0].id);
-            });
+          if (
+            (updated.status === "completed" || updated.status === "completed_with_errors") &&
+            runItems.length === 0
+          ) {
+            loadRunWorkspace(updated);
           }
         });
+        if (hasPendingExport) {
+          api.listExports(activeRun.id).then(setExportsList).catch(() => {});
+        }
       }
     }, 1500);
     return () => window.clearInterval(timer);
-  }, [user, datasets, runs, activeRun]);
+  }, [user, datasets, runs, exportsList, activeRun, runItems.length]);
 
   const handleAuth = async (e: FormEvent) => {
     e.preventDefault();
@@ -95,10 +149,16 @@ export default function App() {
     if (!selectedFile) return;
     setError(null);
     try {
-      const ds = await api.uploadDataset(selectedFile, datasetName || undefined);
+      const ds = await api.uploadDataset(
+        selectedFile,
+        datasetName || undefined,
+        uploadDataType,
+        uploadDataType === "text" ? textColumnInput || undefined : undefined
+      );
       setDatasets((prev) => [ds, ...prev]);
       setSelectedFile(null);
       setDatasetName("");
+      setTextColumnInput("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Upload failed");
     }
@@ -118,16 +178,19 @@ export default function App() {
     }
   };
 
-  const openRunPredictions = async (run: Run) => {
-    setActiveRun(run);
-    const res = await api.listRunItems(run.id);
-    setRunItems(res.items);
-    setSelectedItemId(res.items[0]?.id ?? null);
+  const handleExport = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!activeRun) return;
+    setError(null);
+    try {
+      const exp = await api.createExport(activeRun.id, exportFormat, exportScope, includeFiles);
+      setExportsList((prev) => [exp, ...prev]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to request export");
+    }
   };
 
-  if (loadingAuth) {
-    return <div className="container">Loading…</div>;
-  }
+  if (loadingAuth) return <div className="container">Loading…</div>;
 
   if (!user) {
     return (
@@ -139,21 +202,12 @@ export default function App() {
           {authMode === "register" && (
             <div className="field">
               <label>Display name</label>
-              <input
-                required
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-              />
+              <input required value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
             </div>
           )}
           <div className="field">
             <label>Email</label>
-            <input
-              type="email"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-            />
+            <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
           </div>
           <div className="field">
             <label>Password (min 10 chars)</label>
@@ -180,22 +234,38 @@ export default function App() {
     );
   }
 
-  const selectedItem = runItems.find((i) => i.id === selectedItemId) ?? runItems[0] ?? null;
+  const selectedIndex = runItems.findIndex((i) => i.id === selectedItemId);
+  const selectedItem = selectedIndex >= 0 ? runItems[selectedIndex] : runItems[0] ?? null;
 
   return (
     <div className="container">
       <header className="header">
         <div>
-          <strong>Annotation Wizard</strong> · Phase 1
+          <strong>Annotation Wizard</strong>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+          {user.role === "admin" && (
+            <>
+              <button
+                type="button"
+                className={viewMode === "workspace" ? "" : "secondary"}
+                onClick={() => setViewMode("workspace")}
+              >
+                Workspace
+              </button>
+              <button
+                type="button"
+                className={viewMode === "admin" ? "" : "secondary"}
+                onClick={() => setViewMode("admin")}
+              >
+                Admin
+              </button>
+            </>
+          )}
           <span>
             {user.display_name} <span className="badge">{user.role}</span>
           </span>
-          <button
-            className="secondary"
-            onClick={() => api.logout().then(() => setUser(null))}
-          >
+          <button className="secondary" onClick={() => api.logout().then(() => setUser(null))}>
             Sign Out
           </button>
         </div>
@@ -203,22 +273,49 @@ export default function App() {
 
       {error && <div className="error-banner">{error}</div>}
 
+      {viewMode === "admin" && user.role === "admin" ? (
+        <AdminConsole onError={setError} />
+      ) : (
+        <>
+
       <div className="grid">
         <form className="card" onSubmit={handleUpload}>
-          <h2>1. Upload Image ZIP</h2>
+          <h2>1. Upload Dataset</h2>
+          <div className="field">
+            <label>Data type</label>
+            <select
+              value={uploadDataType}
+              onChange={(e) => setUploadDataType(e.target.value as "image" | "text")}
+            >
+              <option value="image">Image (ZIP)</option>
+              <option value="text">Text (CSV)</option>
+            </select>
+          </div>
           <div className="field">
             <label>Dataset name (optional)</label>
             <input
               value={datasetName}
               onChange={(e) => setDatasetName(e.target.value)}
-              placeholder="Road survey batch"
+              placeholder={uploadDataType === "image" ? "Road survey batch" : "Customer feedback"}
             />
           </div>
+          {uploadDataType === "text" && (
+            <div className="field">
+              <label>Text column name (optional, defaults to 'text' or 1st column)</label>
+              <input
+                value={textColumnInput}
+                onChange={(e) => setTextColumnInput(e.target.value)}
+                placeholder="text"
+              />
+            </div>
+          )}
           <div className="field">
-            <label>ZIP archive (JPEG, PNG, WebP)</label>
+            <label>
+              {uploadDataType === "image" ? "ZIP archive (JPEG, PNG, WebP)" : "CSV file (UTF-8)"}
+            </label>
             <input
               type="file"
-              accept=".zip"
+              accept={uploadDataType === "image" ? ".zip" : ".csv"}
               required
               onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
             />
@@ -284,15 +381,29 @@ export default function App() {
                 <div>
                   <strong>{r.model_version.model}</strong> · {r.items_done}/{r.items_total}
                 </div>
-                <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+                <div style={{ display: "flex", gap: "0.4rem", alignItems: "center" }}>
                   <span className={`badge ${r.status}`}>{r.status}</span>
-                  {(r.status === "completed" || r.status === "completed_with_errors") && (
+                  {(r.status === "queued" || r.status === "running") && (
                     <button
                       type="button"
                       className="secondary"
-                      onClick={() => openRunPredictions(r)}
+                      onClick={() => api.cancelRun(r.id).then(() => refreshData())}
                     >
-                      View
+                      Cancel
+                    </button>
+                  )}
+                  {r.status === "completed_with_errors" && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => api.retryFailed(r.id).then(() => refreshData())}
+                    >
+                      Retry Failed
+                    </button>
+                  )}
+                  {(r.status === "completed" || r.status === "completed_with_errors") && (
+                    <button type="button" className="secondary" onClick={() => loadRunWorkspace(r)}>
+                      Review
                     </button>
                   )}
                 </div>
@@ -302,33 +413,172 @@ export default function App() {
         </form>
       </div>
 
-      {activeRun && runItems.length > 0 && (
+      {activeRun && (
         <div className="card" style={{ marginTop: "1.25rem" }}>
-          <h2>
-            3. Predictions — {activeRun.model_version.model} v{activeRun.model_version.version}
-          </h2>
-          <div className="viewer-layout">
-            <div className="thumb-list">
-              {runItems.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={`thumb-btn ${selectedItem?.id === item.id ? "active" : ""}`}
-                  onClick={() => setSelectedItemId(item.id)}
-                >
-                  {item.thumb_url && <img src={item.thumb_url} alt={`Item ${item.ordinal}`} />}
-                  <div>
-                    <div>#{item.ordinal + 1}</div>
-                    <small>{item.annotations.length} box(es)</small>
-                  </div>
-                </button>
-              ))}
-            </div>
-            <div>
-              {selectedItem && <PredictionViewer item={selectedItem} />}
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: "0.75rem",
+              alignItems: "center",
+            }}
+          >
+            <h2 style={{ margin: 0 }}>
+              3. Review — {activeRun.model_version.model} v{activeRun.model_version.version}{" "}
+              <span className="badge">{activeRun.review_status}</span>
+            </h2>
+            <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+              <select
+                value={filterReviewStatus}
+                onChange={(e) => setFilterReviewStatus(e.target.value)}
+              >
+                <option value="">All review statuses</option>
+                <option value="pending">Pending</option>
+                <option value="reviewed">Reviewed</option>
+              </select>
+              <select value={filterEdited} onChange={(e) => setFilterEdited(e.target.value)}>
+                <option value="">Edited & unedited</option>
+                <option value="true">Edited only</option>
+                <option value="false">Unedited only</option>
+              </select>
+              <select
+                value={sortOrder}
+                onChange={(e) => setSortOrder(e.target.value as "ordinal" | "confidence")}
+              >
+                <option value="ordinal">Sort: Ordinal</option>
+                <option value="confidence">Sort: Lowest confidence</option>
+              </select>
+              <button
+                type="button"
+                onClick={() =>
+                  api
+                    .markRunReviewed(activeRun.id)
+                    .then((updated) => {
+                      setActiveRun(updated);
+                      refreshData();
+                    })
+                    .catch((e: Error) => setError(e.message))
+                }
+              >
+                Mark Run Reviewed
+              </button>
             </div>
           </div>
+
+          {activeRun.model_version.task_type === "text_classification" ? (
+            <LabelTable
+              runId={activeRun.id}
+              items={runItems}
+              labelMap={activeRun.model_version.label_map}
+              searchQuery={searchQuery}
+              onSearchChange={setSearchQuery}
+              onItemsReload={() => loadRunWorkspace(activeRun)}
+              onError={setError}
+            />
+          ) : runItems.length > 0 && selectedItem ? (
+            <div className="viewer-layout">
+              <div className="thumb-list">
+                {runItems.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`thumb-btn ${selectedItem.id === item.id ? "active" : ""}`}
+                    onClick={() => setSelectedItemId(item.id)}
+                  >
+                    {item.thumb_url && <img src={item.thumb_url} alt={`Item ${item.ordinal}`} />}
+                    <div>
+                      <div>
+                        #{item.ordinal + 1}{" "}
+                        <span className="badge">{item.review_status}</span>
+                      </div>
+                      <small>
+                        {item.annotations.filter((a) => a.status !== "deleted").length} box(es)
+                      </small>
+                    </div>
+                  </button>
+                ))}
+              </div>
+              <BoxEditor
+                runId={activeRun.id}
+                item={selectedItem}
+                labelMap={activeRun.model_version.label_map}
+                onItemChanged={(updated) =>
+                  setRunItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)))
+                }
+                onNavigate={(delta) => {
+                  const idx = runItems.findIndex((i) => i.id === selectedItem.id);
+                  const next = runItems[idx + delta];
+                  if (next) setSelectedItemId(next.id);
+                }}
+                onError={setError}
+              />
+            </div>
+          ) : (
+            <p style={{ color: "var(--muted)" }}>No items match the current filter.</p>
+          )}
+
+          <hr style={{ borderColor: "var(--border)", margin: "1.25rem 0" }} />
+          <h3>4. Export Annotations</h3>
+          <form
+            onSubmit={handleExport}
+            style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", alignItems: "center" }}
+          >
+            <select value={exportFormat} onChange={(e) => setExportFormat(e.target.value)}>
+              {activeRun.model_version.task_type === "text_classification" ? (
+                <>
+                  <option value="csv">CSV (with original columns)</option>
+                  <option value="json">Canonical JSON</option>
+                </>
+              ) : (
+                <>
+                  <option value="yolo">YOLO (.txt + data.yaml)</option>
+                  <option value="coco">COCO (annotations.json)</option>
+                  <option value="json">Canonical JSON</option>
+                </>
+              )}
+            </select>
+            <select value={exportScope} onChange={(e) => setExportScope(e.target.value)}>
+              <option value="all">All succeeded items</option>
+              <option value="reviewed_only">Reviewed items only</option>
+            </select>
+            {activeRun.model_version.task_type === "image_detection" && (
+              <label style={{ display: "flex", alignItems: "center", gap: "0.35rem" }}>
+                <input
+                  type="checkbox"
+                  checked={includeFiles}
+                  onChange={(e) => setIncludeFiles(e.target.checked)}
+                />
+                Include image files
+              </label>
+            )}
+            <button type="submit">Request Export</button>
+          </form>
+
+          <div style={{ marginTop: "0.75rem" }}>
+            {exportsList.map((exp) => (
+              <div key={exp.id} className="list-item">
+                <div>
+                  <strong>{exp.format.toUpperCase()}</strong> ({exp.scope}) ·{" "}
+                  {exp.item_count ?? 0} item(s)
+                </div>
+                <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+                  <span className={`badge ${exp.status}`}>{exp.status}</span>
+                  {exp.status === "ready" && (
+                    <a
+                      href={api.exportDownloadUrl(exp.id)}
+                      style={{ color: "var(--accent)", fontWeight: 600 }}
+                    >
+                      Download ZIP
+                    </a>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

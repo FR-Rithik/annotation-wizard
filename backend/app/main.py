@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 
-from app.api.routers import auth, datasets, models, ops, runs
+from app.api.routers import admin, auth, datasets, exports, models, ops, review, runs
 from app.core.config import get_settings
 from app.core.contracts import API_PREFIX, UserRole
 from app.core.errors import register_exception_handlers
@@ -87,6 +87,9 @@ def create_app() -> FastAPI:
     app.include_router(models.router, prefix=API_PREFIX)
     app.include_router(datasets.router, prefix=API_PREFIX)
     app.include_router(runs.router, prefix=API_PREFIX)
+    app.include_router(review.router, prefix=API_PREFIX)
+    app.include_router(exports.router, prefix=API_PREFIX)
+    app.include_router(admin.router, prefix=API_PREFIX)
     return app
 
 

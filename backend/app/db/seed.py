@@ -18,6 +18,7 @@ from app.db.session import get_session_factory
 from app.storage.local import LocalStorageBackend
 
 ROAD_DAMAGE_LABELS = {"0": "D00", "1": "D10", "2": "D20", "3": "D40"}
+TEXT_SENTIMENT_LABELS = {"0": "positive", "1": "negative", "2": "neutral"}
 
 
 def seed_initial_data(fixture_onnx: Path | None = None) -> None:
@@ -98,6 +99,65 @@ def seed_initial_data(fixture_onnx: Path | None = None) -> None:
                     activated_at=datetime.now(UTC),
                 )
             )
+
+        # Seed text classification model if tiny fixture is present
+        text_onnx = Path(__file__).resolve().parents[2] / "fixtures" / "text_classifier_tiny.onnx"
+        text_tok = Path(__file__).resolve().parents[2] / "fixtures" / "tokenizer.json"
+        if text_onnx.is_file():
+            t_model = db.scalar(select(Model).where(Model.slug == "sentiment-classifier"))
+            if t_model is None:
+                t_model = Model(
+                    slug="sentiment-classifier",
+                    name="Sentiment Classifier",
+                    description="Single-label text classifier (positive, negative, neutral).",
+                    task_type=TaskType.TEXT_CLASSIFICATION.value,
+                    adapter_key="onnx_text_classifier",
+                    is_active=True,
+                    created_by=admin.id,
+                )
+                db.add(t_model)
+                db.flush()
+
+            t_mv = db.scalar(
+                select(ModelVersion).where(
+                    ModelVersion.model_id == t_model.id, ModelVersion.version == "1.0.0"
+                )
+            )
+            if t_mv is None:
+                t_bytes = text_onnx.read_bytes()
+                t_sha = hashlib.sha256(t_bytes).hexdigest()
+                t_key = f"models/{t_model.id}/1.0.0/model.onnx"
+                storage.put_bytes(t_key, t_bytes)
+                if text_tok.is_file():
+                    storage.put_bytes(
+                        f"models/{t_model.id}/1.0.0/tokenizer.json", text_tok.read_bytes()
+                    )
+
+                t_adapter = registry.get("onnx_text_classifier")
+                t_config = {
+                    "max_length": 256,
+                    "input_names": ["input_ids"],
+                    "low_confidence_threshold": 0.6,
+                    "top_k": 1,
+                }
+                t_adapter.validate_artifact(
+                    storage.resolve_path(t_key),
+                    {int(k): v for k, v in TEXT_SENTIMENT_LABELS.items()},
+                    t_config,
+                )
+                db.add(
+                    ModelVersion(
+                        model_id=t_model.id,
+                        version="1.0.0",
+                        artifact_path=t_key,
+                        artifact_sha256=t_sha,
+                        label_map=TEXT_SENTIMENT_LABELS,
+                        config=t_config,
+                        status=ModelVersionStatus.ACTIVE.value,
+                        created_by=admin.id,
+                        activated_at=datetime.now(UTC),
+                    )
+                )
         db.commit()
 
 

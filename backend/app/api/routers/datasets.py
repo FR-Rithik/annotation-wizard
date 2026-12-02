@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -25,6 +25,7 @@ from app.core.contracts import (
 from app.core.errors import AppError
 from app.db.models import Dataset, DatasetItem, User
 from app.db.session import get_db
+from app.services.audit import record_audit
 from app.storage.local import LocalStorageBackend
 
 router = APIRouter(prefix="/datasets", tags=["datasets"])
@@ -89,9 +90,11 @@ def _get_owned_dataset(db: Session, dataset_id: uuid.UUID, owner_id: uuid.UUID) 
 
 @router.post("", response_model=DatasetOut, status_code=status.HTTP_202_ACCEPTED)
 async def upload_dataset(
+    request: Request,
     file: UploadFile = File(...),
     name: str | None = Form(default=None),
     data_type: DataType = Form(default=DataType.IMAGE),
+    text_column: str | None = Form(default=None),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     storage: LocalStorageBackend = Depends(get_storage),
@@ -138,11 +141,22 @@ async def upload_dataset(
         status=DatasetStatus.VALIDATING.value,
         source_filename=raw_name,
         source_storage_key=source_key,
+        text_column=text_column.strip() if text_column else None,
         item_count=0,
         size_bytes=total_read,
         expires_at=datetime.now(UTC) + ttl,
     )
     db.add(ds)
+    record_audit(
+        db,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="dataset.upload",
+        entity_type="dataset",
+        entity_id=str(ds.id),
+        request=request,
+        details={"data_type": ds.data_type, "size_bytes": total_read},
+    )
     db.commit()
     db.refresh(ds)
     return _to_dataset_out(ds)
@@ -191,8 +205,14 @@ def patch_dataset(
     ds = _get_owned_dataset(db, dataset_id, user.id)
     if body.name is not None:
         ds.name = body.name.strip()
-    if body.text_column is not None:
-        ds.text_column = body.text_column.strip()
+    if body.text_column is not None and ds.data_type == DataType.TEXT.value:
+        new_col = body.text_column.strip()
+        if new_col != ds.text_column:
+            ds.text_column = new_col
+            for item in list(ds.items):
+                db.delete(item)
+            ds.item_count = 0
+            ds.status = DatasetStatus.VALIDATING.value
     db.commit()
     db.refresh(ds)
     return _to_dataset_out(ds)
@@ -201,12 +221,22 @@ def patch_dataset(
 @router.delete("/{dataset_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_dataset(
     dataset_id: uuid.UUID,
+    request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     storage: LocalStorageBackend = Depends(get_storage),
 ) -> None:
     ds = _get_owned_dataset(db, dataset_id, user.id)
     ds.status = DatasetStatus.DELETED.value
+    record_audit(
+        db,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="dataset.delete",
+        entity_type="dataset",
+        entity_id=str(ds.id),
+        request=request,
+    )
     db.delete(ds)
     db.commit()
     storage.delete_prefix(f"datasets/{dataset_id}")

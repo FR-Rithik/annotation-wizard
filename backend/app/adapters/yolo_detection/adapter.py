@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import posixpath
+import shutil
 import stat
 import zipfile
 from collections.abc import Iterable
@@ -574,4 +576,156 @@ class YoloDetectionAdapter:
         items: Iterable[ItemWithAnnotations],
         out_dir: Path,
     ) -> ExportResult:
-        raise NotImplementedError("Image exports are implemented in Phase 2")
+        if fmt not in self.export_formats:
+            raise AdapterError(f"Unsupported image export format: {fmt}")
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        items_list = list(items)
+        written: list[Path] = []
+        sorted_labels = sorted(run.label_map.items(), key=lambda kv: kv[0])
+
+        images_dir = out_dir / "images"
+        if run.include_files:
+            images_dir.mkdir(parents=True, exist_ok=True)
+
+        def _item_stem(it: ItemWithAnnotations) -> str:
+            base = Path(it.source_name).stem or f"item_{it.ordinal}"
+            return f"{it.ordinal:05d}_{base}"
+
+        if fmt == "yolo":
+            labels_dir = out_dir / "labels"
+            labels_dir.mkdir(parents=True, exist_ok=True)
+            for it in items_list:
+                stem = _item_stem(it)
+                img_w = float(it.metadata.get("width") or 0)
+                img_h = float(it.metadata.get("height") or 0)
+                lines: list[str] = []
+                for ann in it.annotations:
+                    if ann.status == "deleted" or ann.current is None or ann.kind != "bbox":
+                        continue
+                    if img_w <= 0 or img_h <= 0:
+                        continue
+                    box = ann.current["box"]
+                    cx = ((float(box["x_min"]) + float(box["x_max"])) / 2.0) / img_w
+                    cy = ((float(box["y_min"]) + float(box["y_max"])) / 2.0) / img_h
+                    bw = (float(box["x_max"]) - float(box["x_min"])) / img_w
+                    bh = (float(box["y_max"]) - float(box["y_min"])) / img_h
+                    cx = min(max(cx, 0.0), 1.0)
+                    cy = min(max(cy, 0.0), 1.0)
+                    bw = min(max(bw, 0.0), 1.0)
+                    bh = min(max(bh, 0.0), 1.0)
+                    cid = int(ann.current["label_id"])
+                    lines.append(f"{cid} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
+
+                lbl_path = labels_dir / f"{stem}.txt"
+                lbl_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+                written.append(lbl_path)
+
+                if run.include_files and it.file_path and it.file_path.is_file():
+                    dest_img = images_dir / f"{stem}{it.file_path.suffix}"
+                    shutil.copy2(it.file_path, dest_img)
+                    written.append(dest_img)
+
+            yaml_lines = [
+                "path: .",
+                "train: images" if run.include_files else "train: .",
+                "val: images" if run.include_files else "val: .",
+                f"nc: {len(sorted_labels)}",
+                "names:",
+            ]
+            for cid, name in sorted_labels:
+                yaml_lines.append(f"  {cid}: {name}")
+            yaml_path = out_dir / "data.yaml"
+            yaml_path.write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
+            written.append(yaml_path)
+
+        elif fmt == "coco":
+            coco_images: list[dict[str, Any]] = []
+            coco_annotations: list[dict[str, Any]] = []
+            coco_categories = [
+                {"id": cid + 1, "name": name, "supercategory": "object"}
+                for cid, name in sorted_labels
+            ]
+            ann_id = 1
+            for idx, it in enumerate(items_list, start=1):
+                stem = _item_stem(it)
+                ext = it.file_path.suffix if it.file_path else ".jpg"
+                file_name = f"images/{stem}{ext}" if run.include_files else f"{stem}{ext}"
+                coco_images.append(
+                    {
+                        "id": idx,
+                        "file_name": file_name,
+                        "width": int(it.metadata.get("width") or 0),
+                        "height": int(it.metadata.get("height") or 0),
+                    }
+                )
+                if run.include_files and it.file_path and it.file_path.is_file():
+                    dest_img = images_dir / f"{stem}{ext}"
+                    shutil.copy2(it.file_path, dest_img)
+                    written.append(dest_img)
+
+                for ann in it.annotations:
+                    if ann.status == "deleted" or ann.current is None or ann.kind != "bbox":
+                        continue
+                    box = ann.current["box"]
+                    x = float(box["x_min"])
+                    y = float(box["y_min"])
+                    w = float(box["x_max"]) - x
+                    h = float(box["y_max"]) - y
+                    coco_annotations.append(
+                        {
+                            "id": ann_id,
+                            "image_id": idx,
+                            "category_id": int(ann.current["label_id"]) + 1,
+                            "bbox": [round(x, 2), round(y, 2), round(w, 2), round(h, 2)],
+                            "area": round(w * h, 2),
+                            "iscrowd": 0,
+                        }
+                    )
+                    ann_id += 1
+
+            coco_path = out_dir / "annotations.json"
+            coco_path.write_text(
+                json.dumps(
+                    {
+                        "images": coco_images,
+                        "annotations": coco_annotations,
+                        "categories": coco_categories,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            written.append(coco_path)
+
+        elif fmt == "json":
+            json_items: list[dict[str, Any]] = []
+            for it in items_list:
+                stem = _item_stem(it)
+                if run.include_files and it.file_path and it.file_path.is_file():
+                    dest_img = images_dir / f"{stem}{it.file_path.suffix}"
+                    shutil.copy2(it.file_path, dest_img)
+                    written.append(dest_img)
+                json_items.append(
+                    {
+                        "ordinal": it.ordinal,
+                        "source_name": it.source_name,
+                        "review_status": it.review_status,
+                        "metadata": it.metadata,
+                        "annotations": [
+                            {
+                                "kind": ann.kind,
+                                "status": ann.status,
+                                "original": ann.original,
+                                "current": ann.current,
+                                "confidence": ann.confidence,
+                            }
+                            for ann in it.annotations
+                        ],
+                    }
+                )
+            json_path = out_dir / "annotations.json"
+            json_path.write_text(json.dumps({"items": json_items}, indent=2), encoding="utf-8")
+            written.append(json_path)
+
+        return ExportResult(files_written=written, item_count=len(items_list))

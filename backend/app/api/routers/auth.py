@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -22,6 +22,7 @@ from app.core.security import (
 )
 from app.db.models import User
 from app.db.session import get_db
+from app.services.audit import record_audit
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -68,6 +69,7 @@ def _set_auth_cookies(response: Response, user: User, settings: Settings) -> Non
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 def register(
     body: RegisterRequest,
+    request: Request,
     response: Response,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -91,6 +93,16 @@ def register(
         last_login_at=datetime.now(UTC),
     )
     db.add(user)
+    db.flush()
+    record_audit(
+        db,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="auth.register",
+        entity_type="user",
+        entity_id=str(user.id),
+        request=request,
+    )
     db.commit()
     db.refresh(user)
 
@@ -106,6 +118,7 @@ def register(
 @router.post("/login", response_model=UserResponse)
 def login(
     body: LoginRequest,
+    request: Request,
     response: Response,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -113,13 +126,45 @@ def login(
     email = body.email.strip().lower()
     user = db.scalar(select(User).where(User.email == email))
     if user is None or not verify_password(body.password, user.password_hash):
+        record_audit(
+            db,
+            actor_id=user.id if user else None,
+            actor_role=user.role if user else None,
+            action="auth.login_failed",
+            entity_type="user",
+            entity_id=str(user.id) if user else email,
+            outcome="denied",
+            request=request,
+        )
+        db.commit()
         raise AppError(
             "invalid_credentials", "Invalid email or password", status.HTTP_401_UNAUTHORIZED
         )
     if not user.is_active:
+        record_audit(
+            db,
+            actor_id=user.id,
+            actor_role=user.role,
+            action="auth.login_failed",
+            entity_type="user",
+            entity_id=str(user.id),
+            outcome="denied",
+            request=request,
+            details={"reason": "inactive"},
+        )
+        db.commit()
         raise AppError("account_disabled", "This account is deactivated", status.HTTP_403_FORBIDDEN)
 
     user.last_login_at = datetime.now(UTC)
+    record_audit(
+        db,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="auth.login",
+        entity_type="user",
+        entity_id=str(user.id),
+        request=request,
+    )
     db.commit()
 
     _set_auth_cookies(response, user, settings)
@@ -133,10 +178,22 @@ def login(
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
 def logout(
+    request: Request,
     response: Response,
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> None:
+    record_audit(
+        db,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="auth.logout",
+        entity_type="user",
+        entity_id=str(user.id),
+        request=request,
+    )
+    db.commit()
     response.delete_cookie(settings.cookie_name, path="/")
     response.delete_cookie(settings.csrf_cookie_name, path="/")
 

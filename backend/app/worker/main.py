@@ -15,6 +15,7 @@ from app.worker.processor import (
     claim_next_run,
     execute_run,
     process_one_dataset,
+    process_one_export,
     recover_stalled_runs,
 )
 
@@ -54,6 +55,9 @@ def run_worker_loop() -> None:
             last_recovery = now
 
         if process_one_dataset(session_factory, storage, registry, settings):
+            did_work = True
+
+        if process_one_export(session_factory, storage, registry):
             did_work = True
 
         with session_factory() as db:
