@@ -75,7 +75,9 @@ def add_annotation(
         kind=body.kind.value,
         payload=body.current,
     )
-    if record_review_saved_summary(db, run=run, user_id=user.id, actor_role=user.role, request=request):
+    if record_review_saved_summary(
+        db, run=run, user_id=user.id, actor_role=user.role, request=request
+    ):
         db.commit()
     return _to_ann_out(ann)
 
@@ -98,7 +100,9 @@ def patch_annotation(
         expected_updated_at=body.expected_updated_at,
         new_current=body.current,
     )
-    if record_review_saved_summary(db, run=run, user_id=user.id, actor_role=user.role, request=request):
+    if record_review_saved_summary(
+        db, run=run, user_id=user.id, actor_role=user.role, request=request
+    ):
         db.commit()
     return _to_ann_out(updated)
 
@@ -112,7 +116,9 @@ def delete_annotation(
 ) -> None:
     run, ri, ann = review_svc.get_owned_annotation(db, annotation_id, user.id)
     review_svc.delete_annotation(db, run=run, run_item=ri, ann=ann, user_id=user.id)
-    if record_review_saved_summary(db, run=run, user_id=user.id, actor_role=user.role, request=request):
+    if record_review_saved_summary(
+        db, run=run, user_id=user.id, actor_role=user.role, request=request
+    ):
         db.commit()
 
 
@@ -125,7 +131,9 @@ def reset_annotation(
 ) -> AnnotationOut:
     run, ri, ann = review_svc.get_owned_annotation(db, annotation_id, user.id)
     restored = review_svc.reset_annotation(db, run=run, run_item=ri, ann=ann, user_id=user.id)
-    if record_review_saved_summary(db, run=run, user_id=user.id, actor_role=user.role, request=request):
+    if record_review_saved_summary(
+        db, run=run, user_id=user.id, actor_role=user.role, request=request
+    ):
         db.commit()
     return _to_ann_out(restored)
 
@@ -140,7 +148,9 @@ def reset_item(
 ) -> None:
     run, ri = review_svc.get_owned_run_item(db, run_id, item_id, user.id)
     review_svc.reset_run_item(db, run=run, run_item=ri, user_id=user.id)
-    if record_review_saved_summary(db, run=run, user_id=user.id, actor_role=user.role, request=request):
+    if record_review_saved_summary(
+        db, run=run, user_id=user.id, actor_role=user.role, request=request
+    ):
         db.commit()
 
 

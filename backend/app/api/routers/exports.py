@@ -47,13 +47,19 @@ class ExportOut(BaseModel):
 
 
 def _to_export_out(exp: Export) -> ExportOut:
+    expires_at = exp.expires_at
+    is_expired = (
+        expires_at is not None
+        and expires_at <= datetime.now(UTC)
+        and exp.status in {ExportStatus.READY.value, ExportStatus.FAILED.value}
+    )
     return ExportOut(
         id=str(exp.id),
         run_id=str(exp.run_id),
         format=exp.format,
         scope=exp.scope,
         include_files=exp.include_files,
-        status=exp.status,
+        status=ExportStatus.EXPIRED.value if is_expired else exp.status,
         file_sha256=exp.file_sha256,
         size_bytes=exp.size_bytes,
         item_count=exp.item_count,
@@ -169,6 +175,14 @@ def download_export(
     storage: LocalStorageBackend = Depends(get_storage),
 ) -> FileResponse:
     exp = _get_owned_export(db, export_id, user.id)
+    if exp.expires_at is not None and exp.expires_at <= datetime.now(UTC):
+        if exp.file_path:
+            storage.delete(exp.file_path)
+        exp.file_path = None
+        exp.status = ExportStatus.EXPIRED.value
+        exp.completed_at = datetime.now(UTC)
+        db.commit()
+        raise AppError("export_expired", "Export has expired", status.HTTP_410_GONE)
     if exp.status != ExportStatus.READY.value or not exp.file_path:
         raise AppError(
             "export_not_ready", f"Export status is '{exp.status}'", status.HTTP_409_CONFLICT

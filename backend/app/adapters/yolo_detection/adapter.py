@@ -261,6 +261,7 @@ class YoloDetectionAdapter:
         yield_items: bool,
     ) -> tuple[ValidationReport, list[NewItem]]:
         max_images = int(options.get("max_images", 500))
+        max_members = int(options.get("max_zip_members", 1000))
         max_upload_bytes = int(options.get("max_upload_mb", 100)) * 1024 * 1024
         max_image_bytes = int(options.get("max_image_mb", 10)) * 1024 * 1024
         max_image_pixels = int(options.get("max_image_pixels", 40_000_000))
@@ -284,7 +285,23 @@ class YoloDetectionAdapter:
             return report, []
 
         with zf:
-            for info in zf.infolist():
+            members = zf.infolist()
+            if len(members) > max_members:
+                return (
+                    ValidationReport(
+                        is_valid=False,
+                        accepted_count=0,
+                        rejected_count=len(members),
+                        issues=[
+                            ValidationIssue(
+                                item_ref="<archive>",
+                                reason=f"Archive exceeds the {max_members} member limit",
+                            )
+                        ],
+                    ),
+                    [],
+                )
+            for info in members:
                 if info.is_dir():
                     continue
                 if info.filename.startswith("__MACOSX/"):

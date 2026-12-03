@@ -11,6 +11,7 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import get_session_factory
 from app.storage.local import LocalStorageBackend
+from app.worker.maintenance import purge_expired_data
 from app.worker.processor import (
     claim_next_run,
     execute_run,
@@ -27,7 +28,7 @@ def run_worker_loop() -> None:
     configure_logging(settings.log_level)
     storage = LocalStorageBackend(settings.data_dir)
     registry = get_adapter_registry()
-    session_factory = get_session_factory()
+    session_factory = get_session_factory(settings.worker_database_url)
     worker_id = f"worker-{os.getpid()}"
 
     stopping = False
@@ -41,6 +42,7 @@ def run_worker_loop() -> None:
     signal.signal(signal.SIGTERM, _handle_sig)
 
     last_recovery = 0.0
+    last_maintenance = 0.0
     logger.info("Worker %s started", worker_id)
 
     while not stopping:
@@ -53,6 +55,12 @@ def run_worker_loop() -> None:
                 if recovered:
                     logger.warning("Recovered %d stalled run(s)", recovered)
             last_recovery = now
+
+        if now - last_maintenance >= settings.maintenance_interval_seconds:
+            purged = purge_expired_data(session_factory, storage, settings)
+            if purged:
+                logger.info("Retention maintenance processed %d record(s)", purged)
+            last_maintenance = now
 
         if process_one_dataset(session_factory, storage, registry, settings):
             did_work = True

@@ -38,10 +38,7 @@ from app.worker.processor import (
     process_one_export,
 )
 
-TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+psycopg://postgres:postgres@localhost:5433/annotation_wizard",
-)
+TEST_DB_URL = os.environ.get("TEST_DATABASE_URL")
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures"
 TEXT_LABELS = {0: "positive", 1: "negative", 2: "neutral"}
 
@@ -132,9 +129,17 @@ def test_text_adapter_validate_ingest_infer_and_export(tmp_path: Path) -> None:
 
 @pytest.fixture(scope="module")
 def pg_env(tmp_path_factory: pytest.TempPathFactory) -> Generator[Settings, None, None]:
+    if TEST_DB_URL is None:
+        pytest.skip(
+            "Set TEST_DATABASE_URL to a disposable PostgreSQL database for integration tests"
+        )
+    assert TEST_DB_URL is not None
     data_dir = tmp_path_factory.mktemp("pg_data_p3")
     os.environ["DATABASE_URL"] = TEST_DB_URL
+    os.environ["MIGRATION_DATABASE_URL"] = TEST_DB_URL
     os.environ["DATA_DIR"] = str(data_dir)
+    os.environ["BOOTSTRAP_ADMIN_EMAIL"] = "admin@example.com"
+    os.environ["BOOTSTRAP_ADMIN_PASSWORD"] = "AdminPass123!"
     get_settings.cache_clear()
     get_engine.cache_clear()
     get_session_factory.cache_clear()

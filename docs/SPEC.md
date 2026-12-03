@@ -1163,7 +1163,7 @@ Edit a box:
 Passwords are hashed with Argon2id. The minimum length is 10 characters. Plain-text passwords are never logged.
 A successful login sets a JWT in an httpOnly, secure, SameSite=Lax cookie. The token lasts 30 minutes and is re-issued on activity up to an absolute limit of 8 hours.
 The API loads the user on every request, so deactivation and role changes apply immediately.
-Login and registration endpoints are rate limited per IP address and per account name.
+Login, registration, and password reset endpoints are rate limited per client IP address and per account name. Behind the bundled Nginx proxy, the API uses the proxy-overwritten `X-Real-IP` header; Nginx also applies its own IP limit. Reset requests return the same response for known and unknown accounts and use single-use expiring tokens stored as hashes. Production reset links are delivered by email; the token is in the URL fragment so it is not sent in HTTP requests or access logs. Development may return a one-time token in the response when SMTP is not configured, and tokens are never logged. Bootstrap admin credentials are supplied only to the migration/seed service, not the API.
 State-changing requests require a CSRF header in addition to the cookie. CORS allows only the web origin.
 10.2 Authorization
 Every query on user data is filtered by owner. A request for another user’s resource returns 404, not 403, so existence is not revealed. Admin access to other users’ data is read-only and is recorded in the audit log.
@@ -1213,7 +1213,7 @@ The worker runs as a non-root user, mounts model files read-only, and has no out
 Every artifact has a recorded SHA-256 checksum, checked again when a run loads it.
 10.5 Platform protections
 TLS everywhere outside local development. HSTS, a restrictive Content Security Policy, and X-Content-Type-Options are set by the proxy.
-Separate database roles: the API role, the worker role, and a maintenance role. The audit table grants only INSERT and SELECT to the API and worker roles.
+Separate database roles: the API role, the worker role, and a read-only maintenance role. The audit table grants only INSERT and SELECT to the API and worker roles. Schema migrations run in a one-shot service with privileged credentials. The worker has no outbound network access and mounts model artifacts read-only.
 Files are served only through the API after an ownership check. Storage paths are never exposed.
 Secrets come from environment variables or secret files and are never committed.
 Logs contain identifiers, not dataset content, passwords, or tokens.
@@ -1311,7 +1311,13 @@ All settings are environment variables with documented defaults.
 Variable
 Meaning
 DATABASE_URL
-Connection string for the application role
+Connection string for the API application role (`aw_app`)
+WORKER_DATABASE_URL
+Connection string for the worker role (`aw_worker`)
+MIGRATION_DATABASE_URL
+Privileged connection used only by the one-shot migration service
+APP_DB_PASSWORD, WORKER_DB_PASSWORD, MAINTENANCE_DB_PASSWORD
+Passwords assigned to the non-superuser runtime roles during migration
 DATA_DIR
 Root of the storage volume
 SECRET_KEY
@@ -1326,10 +1332,22 @@ HEARTBEAT_SECONDS, STALL_SECONDS
 Heartbeat interval and stall limit
 ITEM_TIMEOUT_SECONDS
 Per-item processing limit
-DATASET_TTL_DAYS, EXPORT_TTL_DAYS, DEMO_TTL_HOURS
+DATASET_TTL_DAYS, EXPORT_TTL_DAYS, DEMO_TTL_HOURS, RETENTION_BATCH_SIZE, MAINTENANCE_INTERVAL_SECONDS
 Retention
 BOOTSTRAP_ADMIN_EMAIL, BOOTSTRAP_ADMIN_PASSWORD
-Creates the first admin when no admin exists
+Creates the first admin when no admin exists; supplied only to the migration/seed service
+AUTH_RATE_LIMIT_IP_ATTEMPTS, AUTH_RATE_LIMIT_ACCOUNT_ATTEMPTS, AUTH_RATE_LIMIT_WINDOW_SECONDS
+Authentication throttling
+PASSWORD_RESET_TOKEN_MINUTES
+Password reset lifetime
+SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM_EMAIL, PUBLIC_BASE_URL
+Password reset delivery
+COOKIE_SECURE
+Secure session cookie flag
+MAX_ZIP_MEMBERS
+Maximum ZIP member count
+BACKUP_RETENTION_DAYS
+Backup rotation period
 LOG_LEVEL
 Logging verbosity
 12.3 Repository layout
@@ -1339,11 +1357,11 @@ Continuous integration runs lint, type checks, and tests, then builds images tag
 A release runs alembic upgrade head before the new API and worker start.
 Migrations follow expand then contract: a release never removes a column the previous release still reads. This keeps a one-step rollback safe.
 12.5 Backup and recovery
-A nightly database dump and a snapshot of /data, kept for 14 days (configurable).
+A nightly database dump and a snapshot of all storage volumes, kept for 14 days (configurable). Back up PostgreSQL and storage consistently while API and worker writes are paused.
 A restore drill before the first real deployment, and again after any storage change.
 Exports can be excluded from backups because they can be rebuilt from annotations.
 12.6 Runbook topics
-Stuck run (check heartbeat, requeue), full disk (expire data, check largest datasets), adapter failure after a deploy (retire the version, roll back), lost admin access (bootstrap variables), and secret rotation.
+Stuck run, full disk, adapter failure after a deploy, lost admin access, and secret rotation are documented in docs/RUNBOOK.md.
 13. Testing strategy
 Level
 What it covers
@@ -1453,7 +1471,7 @@ One small server with Compose, a handful of users
 Phase 6
 2
 Email delivery for password reset
-Log the link in development, add SMTP later
+SMTP delivery in production; return a non-logged development reset token without SMTP
 Phase 6
 3
 Which text model ships first

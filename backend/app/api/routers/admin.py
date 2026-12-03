@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +27,19 @@ from app.core.contracts import (
     UserRole,
 )
 from app.core.errors import AppError
+from app.core.pagination import decode_id_cursor, encode_id_cursor
 from app.core.security import MIN_PASSWORD_LENGTH, hash_password
-from app.db.models import AuditLog, Dataset, DatasetItem, Model, ModelVersion, Run, RunItem, User
+from app.db.models import (
+    AuditLog,
+    Dataset,
+    DatasetItem,
+    Export,
+    Model,
+    ModelVersion,
+    Run,
+    RunItem,
+    User,
+)
 from app.db.session import get_db
 from app.services.audit import record_audit
 from app.storage.local import LocalStorageBackend
@@ -369,7 +380,8 @@ async def create_model_version(
 def patch_model_version(
     version_id: uuid.UUID,
     body: PatchModelVersionRequest,
-    _admin: User = Depends(require_admin),
+    request: Request,
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> AdminModelVersionOut:
     mv = db.get(ModelVersion, version_id)
@@ -387,12 +399,30 @@ def patch_model_version(
     model = db.get(Model, mv.model_id)
     assert model is not None
     adapter = get_adapter_registry().get(model.adapter_key)
+    changed_fields: list[str] = []
 
     if body.label_map is not None:
-        mv.label_map = {str(int(k)): str(v) for k, v in body.label_map.items()}
+        label_map = {str(int(k)): str(v) for k, v in body.label_map.items()}
+        if label_map != mv.label_map:
+            mv.label_map = label_map
+            changed_fields.append("label_map")
     if body.config is not None:
-        mv.config = _validate_config_against_schema(body.config, adapter.config_schema())
+        new_config = _validate_config_against_schema(body.config, adapter.config_schema())
+        if new_config != mv.config:
+            mv.config = new_config
+            changed_fields.append("config")
 
+    if changed_fields:
+        record_audit(
+            db,
+            actor_id=admin.id,
+            actor_role=admin.role,
+            action="model_version.update",
+            entity_type="model_version",
+            entity_id=str(mv.id),
+            request=request,
+            details={"fields": changed_fields},
+        )
     db.commit()
     db.refresh(mv)
     return _to_mv_out(mv)
@@ -551,18 +581,28 @@ def patch_user(
         )
     if body.is_active is not None and body.is_active != u.is_active:
         u.is_active = body.is_active
-        if not u.is_active:
+        record_audit(
+            db,
+            actor_id=admin.id,
+            actor_role=admin.role,
+            action="user.activate" if u.is_active else "user.deactivate",
+            entity_type="user",
+            entity_id=str(u.id),
+            request=request,
+        )
+    if body.display_name is not None:
+        display_name = body.display_name.strip()
+        if display_name != u.display_name:
+            u.display_name = display_name
             record_audit(
                 db,
                 actor_id=admin.id,
                 actor_role=admin.role,
-                action="user.deactivate",
+                action="user.display_name_change",
                 entity_type="user",
                 entity_id=str(u.id),
                 request=request,
             )
-    if body.display_name is not None:
-        u.display_name = body.display_name.strip()
     db.commit()
     db.refresh(u)
     return AdminUserOut(
@@ -693,6 +733,103 @@ def admin_stats(
     }
 
 
+@router.get("/metrics")
+def admin_metrics(
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return a bounded, admin-only operational snapshot for the last 24 hours."""
+    now = datetime.now(UTC)
+    since = now - timedelta(hours=24)
+    queued = db.scalar(select(func.count()).select_from(Run).where(Run.status == "queued")) or 0
+    run_counts = dict(db.execute(select(Run.status, func.count()).group_by(Run.status)).all())
+    dataset_bytes = (
+        db.scalar(
+            select(func.coalesce(func.sum(Dataset.size_bytes), 0)).where(
+                Dataset.status != "deleted"
+            )
+        )
+        or 0
+    )
+    export_bytes = (
+        db.scalar(
+            select(func.coalesce(func.sum(Export.size_bytes), 0)).where(
+                Export.status == "ready"
+            )
+        )
+        or 0
+    )
+    upload_count, upload_bytes, max_upload_bytes = db.execute(
+        select(
+            func.count(Dataset.id),
+            func.coalesce(func.sum(Dataset.size_bytes), 0),
+            func.coalesce(func.max(Dataset.size_bytes), 0),
+        ).where(Dataset.created_at >= since)
+    ).one()
+    p50_inference, p95_inference = db.execute(
+        select(
+            func.percentile_cont(0.50).within_group(RunItem.inference_ms),
+            func.percentile_cont(0.95).within_group(RunItem.inference_ms),
+        )
+        .join(Run, RunItem.run_id == Run.id)
+        .where(Run.finished_at >= since, RunItem.inference_ms.is_not(None))
+    ).one()
+    adapter_counts = db.execute(
+        select(
+            Model.adapter_key,
+            func.count(RunItem.id),
+            func.count(RunItem.id).filter(RunItem.status == "failed"),
+        )
+        .join(Run, RunItem.run_id == Run.id)
+        .join(ModelVersion, Run.model_version_id == ModelVersion.id)
+        .join(Model, ModelVersion.model_id == Model.id)
+        .where(Run.created_at >= since)
+        .group_by(Model.adapter_key)
+    ).all()
+    export_times = [
+        max(0.0, (completed - created).total_seconds() * 1000)
+        for created, completed in db.execute(
+            select(Export.created_at, Export.completed_at).where(
+                Export.completed_at >= since,
+                Export.completed_at.is_not(None),
+            )
+        ).all()
+        if completed is not None
+    ]
+    export_times.sort()
+
+    def percentile(values: list[float], fraction: float) -> float | None:
+        if not values:
+            return None
+        index = min(len(values) - 1, int((len(values) - 1) * fraction))
+        return round(values[index], 2)
+
+    return {
+        "measured_at": now,
+        "window_hours": 24,
+        "queue_depth": int(queued),
+        "runs_by_status": {str(key): int(value) for key, value in run_counts.items()},
+        "storage_bytes": int(dataset_bytes) + int(export_bytes),
+        "uploads_24h": {
+            "count": int(upload_count),
+            "bytes": int(upload_bytes),
+            "max_bytes": int(max_upload_bytes),
+        },
+        "inference_ms": {
+            "p50": round(float(p50_inference), 2) if p50_inference is not None else None,
+            "p95": round(float(p95_inference), 2) if p95_inference is not None else None,
+        },
+        "failure_rate_by_adapter": {
+            str(adapter): round(int(failed) / int(total), 4) if total else 0.0
+            for adapter, total, failed in adapter_counts
+        },
+        "export_build_ms": {
+            "p50": percentile(export_times, 0.50),
+            "p95": percentile(export_times, 0.95),
+        },
+    }
+
+
 class AuditLogOut(BaseModel):
     id: int
     occurred_at: datetime
@@ -703,6 +840,7 @@ class AuditLogOut(BaseModel):
     entity_id: str
     outcome: str
     ip_address: str | None
+    user_agent: str | None
     details: dict[str, Any]
 
 
@@ -713,14 +851,15 @@ def list_audit_logs(
     entity_type: str | None = Query(default=None),
     entity_id: str | None = Query(default=None),
     outcome: str | None = Query(default=None),
-    from_dt: datetime | None = Query(default=None),
-    to_dt: datetime | None = Query(default=None),
+    from_dt: datetime | None = Query(default=None, alias="from"),
+    to_dt: datetime | None = Query(default=None, alias="to"),
     limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
-    cursor: int = Query(default=0, ge=0),
+    cursor: str | None = Query(default=None),
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> CursorPage[AuditLogOut]:
-    stmt = select(AuditLog).order_by(AuditLog.id.desc())
+    cursor_id = decode_id_cursor(cursor)
+    stmt = select(AuditLog)
     if actor_id is not None:
         stmt = stmt.where(AuditLog.actor_id == actor_id)
     if action is not None:
@@ -735,9 +874,12 @@ def list_audit_logs(
         stmt = stmt.where(AuditLog.occurred_at >= from_dt)
     if to_dt is not None:
         stmt = stmt.where(AuditLog.occurred_at <= to_dt)
+    if cursor_id is not None:
+        stmt = stmt.where(AuditLog.id < cursor_id)
 
-    rows = list(db.scalars(stmt.offset(cursor).limit(limit + 1)).all())
+    rows = list(db.scalars(stmt.order_by(AuditLog.id.desc()).limit(limit + 1)).all())
     has_more = len(rows) > limit
+    page_rows = rows[:limit]
     return CursorPage(
         items=[
             AuditLogOut(
@@ -750,10 +892,11 @@ def list_audit_logs(
                 entity_id=a.entity_id,
                 outcome=a.outcome,
                 ip_address=str(a.ip_address) if a.ip_address else None,
+                user_agent=a.user_agent,
                 details=a.details,
             )
-            for a in rows[:limit]
+            for a in page_rows
         ],
-        next_cursor=str(cursor + limit) if has_more else None,
+        next_cursor=encode_id_cursor(page_rows[-1].id) if has_more else None,
         has_more=has_more,
     )

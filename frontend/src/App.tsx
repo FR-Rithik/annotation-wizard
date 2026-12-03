@@ -5,20 +5,31 @@ import {
   type ExportRecord,
   type ModelInfo,
   type Run,
+  type RunEvent,
   type RunItem,
   type User,
 } from "./api/client";
 import { AdminConsole } from "./components/AdminConsole";
 import { BoxEditor } from "./components/BoxEditor";
 import { LabelTable } from "./components/LabelTable";
+import { RunTimeline } from "./components/RunTimeline";
+
+type AuthMode = "login" | "register" | "forgot" | "reset";
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [viewMode, setViewMode] = useState<"workspace" | "admin">("workspace");
   const [loadingAuth, setLoadingAuth] = useState(true);
-  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const initialResetToken = new URLSearchParams(window.location.hash.replace(/^#/, "")).get(
+    "reset_token"
+  );
+  const [authMode, setAuthMode] = useState<AuthMode>(initialResetToken ? "reset" : "login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [resetToken, setResetToken] = useState(initialResetToken ?? "");
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [displayName, setDisplayName] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -35,6 +46,10 @@ export default function App() {
 
   const [activeRun, setActiveRun] = useState<Run | null>(null);
   const [runItems, setRunItems] = useState<RunItem[]>([]);
+  const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
+  const [runEventsCursor, setRunEventsCursor] = useState<string | null>(null);
+  const [runEventsHasMore, setRunEventsHasMore] = useState(false);
+  const [runEventsLoading, setRunEventsLoading] = useState(false);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
 
   // Filters
@@ -71,7 +86,27 @@ export default function App() {
     }
   };
 
+  const loadRunEvents = async (runId: string, cursor?: string, reset = false) => {
+    setRunEventsLoading(true);
+    try {
+      const page = await api.listRunEvents(runId, cursor);
+      setRunEvents((current) => {
+        const merged = new Map<number, RunEvent>();
+        if (!reset) current.forEach((event) => merged.set(event.id, event));
+        page.items.forEach((event) => merged.set(event.id, event));
+        return [...merged.values()].sort((left, right) => left.id - right.id);
+      });
+      if (reset || cursor !== undefined) {
+        setRunEventsCursor(page.next_cursor);
+        setRunEventsHasMore(page.has_more);
+      }
+    } finally {
+      setRunEventsLoading(false);
+    }
+  };
+
   const loadRunWorkspace = async (run: Run) => {
+    const isNewRun = activeRun?.id !== run.id;
     setActiveRun(run);
     const isText = run.model_version.task_type === "text_classification";
     setExportFormat(isText ? "csv" : "yolo");
@@ -86,6 +121,7 @@ export default function App() {
     ]);
     setRunItems(itemsRes.items);
     setExportsList(expRes);
+    await loadRunEvents(run.id, undefined, isNewRun);
     if (itemsRes.items[0] && !itemsRes.items.some((i) => i.id === selectedItemId)) {
       setSelectedItemId(itemsRes.items[0].id);
     }
@@ -113,6 +149,7 @@ export default function App() {
     const timer = window.setInterval(() => {
       refreshData().catch(() => {});
       if (activeRun) {
+        loadRunEvents(activeRun.id).catch(() => {});
         api.getRun(activeRun.id).then((updated) => {
           setActiveRun(updated);
           if (
@@ -133,7 +170,33 @@ export default function App() {
   const handleAuth = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    setAuthNotice(null);
     try {
+      if (authMode === "forgot") {
+        const result = await api.requestPasswordReset(email);
+        if (result.development_token) {
+          setResetToken(result.development_token);
+          setAuthMode("reset");
+          setAuthNotice("Development reset token received. Choose a new password to continue.");
+        } else {
+          setAuthNotice(result.message);
+        }
+        return;
+      }
+      if (authMode === "reset") {
+        if (newPassword !== confirmPassword) {
+          setError("Passwords do not match.");
+          return;
+        }
+        const result = await api.confirmPasswordReset(resetToken, newPassword);
+        setPassword("");
+        setNewPassword("");
+        setConfirmPassword("");
+        setAuthMode("login");
+        setAuthNotice(result.message);
+        window.history.replaceState({}, "", window.location.pathname);
+        return;
+      }
       const u =
         authMode === "login"
           ? await api.login(email, password)
@@ -164,6 +227,16 @@ export default function App() {
     }
   };
 
+  const extendDatasetExpiry = async (datasetId: string) => {
+    try {
+      const updated = await api.patchDataset(datasetId, { extend_by_days: 30 });
+      setDatasets((current) => current.map((item) => (item.id === datasetId ? updated : item)));
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not extend dataset retention");
+    }
+  };
+
   const handleStartRun = async (e: FormEvent) => {
     e.preventDefault();
     if (!selectedDatasetId || !selectedVersionId) return;
@@ -173,6 +246,8 @@ export default function App() {
       setRuns((prev) => [run, ...prev]);
       setActiveRun(run);
       setRunItems([]);
+      setRunEvents([]);
+      void loadRunEvents(run.id, undefined, true).catch((e: Error) => setError(e.message));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to start run");
     }
@@ -197,37 +272,111 @@ export default function App() {
       <div className="container" style={{ maxWidth: 440 }}>
         <h1>Annotation Wizard</h1>
         {error && <div className="error-banner">{error}</div>}
+        {authNotice && <div className="success-banner">{authNotice}</div>}
         <form className="card" onSubmit={handleAuth}>
-          <h2>{authMode === "login" ? "Sign In" : "Create Account"}</h2>
+          <h2>
+            {authMode === "login" && "Sign In"}
+            {authMode === "register" && "Create Account"}
+            {authMode === "forgot" && "Reset Password"}
+            {authMode === "reset" && "Choose a New Password"}
+          </h2>
           {authMode === "register" && (
             <div className="field">
               <label>Display name</label>
               <input required value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
             </div>
           )}
-          <div className="field">
-            <label>Email</label>
-            <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
-          </div>
-          <div className="field">
-            <label>Password (min 10 chars)</label>
-            <input
-              type="password"
-              required
-              minLength={10}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-          </div>
-          <div style={{ display: "flex", gap: "0.75rem" }}>
-            <button type="submit">{authMode === "login" ? "Sign In" : "Register"}</button>
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => setAuthMode(authMode === "login" ? "register" : "login")}
-            >
-              {authMode === "login" ? "Need an account?" : "Already have an account?"}
+          {authMode !== "reset" && (
+            <div className="field">
+              <label>Email</label>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </div>
+          )}
+          {(authMode === "login" || authMode === "register") && (
+            <div className="field">
+              <label>Password (min 10 chars)</label>
+              <input
+                type="password"
+                required
+                minLength={10}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </div>
+          )}
+          {authMode === "reset" && (
+            <>
+              <div className="field">
+                <label>New password (min 10 chars)</label>
+                <input
+                  type="password"
+                  required
+                  minLength={10}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label>Confirm new password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={10}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                />
+              </div>
+            </>
+          )}
+          <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
+            <button type="submit">
+              {authMode === "login" && "Sign In"}
+              {authMode === "register" && "Register"}
+              {authMode === "forgot" && "Send Reset Instructions"}
+              {authMode === "reset" && "Reset Password"}
             </button>
+            {(authMode === "login" || authMode === "register") && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  setAuthNotice(null);
+                  setAuthMode(authMode === "login" ? "register" : "login");
+                }}
+              >
+                {authMode === "login" ? "Need an account?" : "Already have an account?"}
+              </button>
+            )}
+            {authMode === "login" && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  setAuthNotice(null);
+                  setAuthMode("forgot");
+                }}
+              >
+                Forgot password?
+              </button>
+            )}
+            {(authMode === "forgot" || authMode === "reset") && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  setAuthNotice(null);
+                  setAuthMode("login");
+                  window.history.replaceState({}, "", window.location.pathname);
+                }}
+              >
+                Back to sign in
+              </button>
+            )}
           </div>
         </form>
       </div>
@@ -329,8 +478,22 @@ export default function App() {
               <div key={ds.id} className="list-item">
                 <div>
                   <strong>{ds.name}</strong> ({ds.item_count} items)
+                  <small className="muted block">
+                    Expires {ds.expires_at ? new Date(ds.expires_at).toLocaleDateString() : "never"}
+                  </small>
                 </div>
-                <span className={`badge ${ds.status}`}>{ds.status}</span>
+                <div className="dataset-actions">
+                  <span className={`badge ${ds.status}`}>{ds.status}</span>
+                  {user.role !== "demo" && ds.status !== "deleted" && (
+                    <button
+                      type="button"
+                      className="secondary small-button"
+                      onClick={() => extendDatasetExpiry(ds.id)}
+                    >
+                      +30 days
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -465,6 +628,19 @@ export default function App() {
               </button>
             </div>
           </div>
+
+          <RunTimeline
+            events={runEvents}
+            hasMore={runEventsHasMore}
+            loading={runEventsLoading}
+            onLoadMore={() => {
+              if (runEventsCursor) {
+                void loadRunEvents(activeRun.id, runEventsCursor).catch((e: Error) =>
+                  setError(e.message)
+                );
+              }
+            }}
+          />
 
           {activeRun.model_version.task_type === "text_classification" ? (
             <LabelTable

@@ -2,45 +2,21 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select
 
 from app.api.routers import admin, auth, datasets, exports, models, ops, review, runs
 from app.core.config import get_settings
-from app.core.contracts import API_PREFIX, UserRole
+from app.core.contracts import API_PREFIX
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging, get_logger, request_id_var, user_id_var
-from app.core.security import hash_password
-from app.db.models import User
-from app.db.session import get_session_factory
 
 logger = get_logger(__name__)
-
-
-def _bootstrap_admin() -> None:
-    settings = get_settings()
-    if not settings.bootstrap_admin_email or not settings.bootstrap_admin_password:
-        return
-    session_factory = get_session_factory()
-    with session_factory() as db:
-        existing_admin = db.scalar(select(User).where(User.role == UserRole.ADMIN.value).limit(1))
-        if existing_admin is not None:
-            return
-        admin = User(
-            email=settings.bootstrap_admin_email.strip().lower(),
-            password_hash=hash_password(settings.bootstrap_admin_password),
-            display_name="Admin",
-            role=UserRole.ADMIN.value,
-            is_active=True,
-        )
-        db.add(admin)
-        db.commit()
-        logger.info("Bootstrapped initial admin account")
 
 
 @asynccontextmanager
@@ -48,7 +24,6 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     configure_logging(settings.log_level)
     settings.data_dir.mkdir(parents=True, exist_ok=True)
-    _bootstrap_admin()
     yield
 
 
@@ -69,12 +44,26 @@ def create_app() -> FastAPI:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        req_id = request.headers.get("X-Request-Id") or str(uuid.uuid4())
+        started = time.perf_counter()
+        supplied_request_id = request.headers.get("X-Request-Id", "")
+        try:
+            req_id = str(uuid.UUID(supplied_request_id))
+        except ValueError:
+            req_id = str(uuid.uuid4())
         tok_req = request_id_var.set(req_id)
         tok_uid = user_id_var.set("-")
         try:
             response = await call_next(request)
             response.headers["X-Request-Id"] = req_id
+            user_id_var.set(getattr(request.state, "user_id", "-"))
+            logger.info(
+                "HTTP request",
+                extra={
+                    "route": request.url.path,
+                    "status_code": response.status_code,
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+                },
+            )
             return response
         finally:
             request_id_var.reset(tok_req)

@@ -34,6 +34,7 @@ export interface Dataset {
   text_column: string | null;
   validation_report: Record<string, unknown> | null;
   created_at: string;
+  expires_at: string | null;
 }
 
 export interface Run {
@@ -114,6 +115,35 @@ export interface ExportRecord {
   item_count: number | null;
   error_message: string | null;
   created_at: string;
+  completed_at?: string | null;
+  expires_at?: string | null;
+}
+
+export interface PasswordResetResponse {
+  message: string;
+  development_token: string | null;
+}
+
+export interface RunEvent {
+  id: number;
+  event_type: string;
+  message: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AuditLog {
+  id: number;
+  occurred_at: string;
+  actor_id: string | null;
+  actor_role: string | null;
+  action: string;
+  entity_type: string;
+  entity_id: string;
+  outcome: string;
+  ip_address: string | null;
+  user_agent: string | null;
+  details: Record<string, unknown>;
 }
 
 export interface AdminAdapter {
@@ -162,6 +192,18 @@ export interface AdminStats {
   datasets_count: number;
   storage_bytes: number;
   runs_by_status: Record<string, number>;
+}
+
+export interface AdminMetrics {
+  measured_at: string;
+  window_hours: number;
+  queue_depth: number;
+  runs_by_status: Record<string, number>;
+  storage_bytes: number;
+  uploads_24h: { count: number; bytes: number; max_bytes: number };
+  inference_ms: { p50: number | null; p95: number | null };
+  failure_rate_by_adapter: Record<string, number>;
+  export_build_ms: { p50: number | null; p95: number | null };
 }
 
 export interface CursorPage<T> {
@@ -218,6 +260,18 @@ export interface RunItemFilters {
   cursor?: number;
 }
 
+export interface AuditLogFilters {
+  actor_id?: string;
+  action?: string;
+  entity_type?: string;
+  entity_id?: string;
+  outcome?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  cursor?: string;
+}
+
 export const api = {
   me: () => apiFetch<User>("/auth/me"),
   login: (email: string, password: string) =>
@@ -229,6 +283,16 @@ export const api = {
     apiFetch<User>("/auth/register", {
       method: "POST",
       body: JSON.stringify({ email, password, display_name }),
+    }),
+  requestPasswordReset: (email: string) =>
+    apiFetch<PasswordResetResponse>("/auth/password-reset/request", {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    }),
+  confirmPasswordReset: (token: string, new_password: string) =>
+    apiFetch<{ message: string }>("/auth/password-reset/confirm", {
+      method: "POST",
+      body: JSON.stringify({ token, new_password }),
     }),
   logout: () => apiFetch<void>("/auth/logout", { method: "POST" }),
   listModels: () => apiFetch<ModelInfo[]>("/models"),
@@ -246,7 +310,10 @@ export const api = {
     if (textColumn) fd.append("text_column", textColumn);
     return apiFetch<Dataset>("/datasets", { method: "POST", body: fd });
   },
-  patchDataset: (id: string, body: { name?: string; text_column?: string }) =>
+  patchDataset: (
+    id: string,
+    body: { name?: string; text_column?: string; extend_by_days?: number }
+  ) =>
     apiFetch<Dataset>(`/datasets/${id}`, {
       method: "PATCH",
       body: JSON.stringify(body),
@@ -258,6 +325,11 @@ export const api = {
       body: JSON.stringify({ dataset_id, model_version_id, params: {} }),
     }),
   getRun: (id: string) => apiFetch<Run>(`/runs/${id}`),
+  listRunEvents: (runId: string, cursor?: string, limit = 50) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (cursor) qs.set("cursor", cursor);
+    return apiFetch<CursorPage<RunEvent>>(`/runs/${runId}/events?${qs.toString()}`);
+  },
   cancelRun: (id: string) => apiFetch<Run>(`/runs/${id}/cancel`, { method: "POST" }),
   retryFailed: (id: string) => apiFetch<Run>(`/runs/${id}/retry-failed`, { method: "POST" }),
   listRunItems: (runId: string, filters: RunItemFilters = {}) => {
@@ -368,4 +440,24 @@ export const api = {
     }),
   adminRuns: () => apiFetch<CursorPage<Run>>("/admin/runs"),
   adminStats: () => apiFetch<AdminStats>("/admin/stats"),
+  adminMetrics: () => apiFetch<AdminMetrics>("/admin/metrics"),
+  adminAuditLogs: (filters: AuditLogFilters = {}) => {
+    const qs = new URLSearchParams();
+    for (const key of [
+      "actor_id",
+      "action",
+      "entity_type",
+      "entity_id",
+      "outcome",
+      "from",
+      "to",
+      "limit",
+      "cursor",
+    ] as const) {
+      const value = filters[key];
+      if (value !== undefined && value !== "") qs.set(key, String(value));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<CursorPage<AuditLog>>(`/admin/audit-logs${suffix}`);
+  },
 };

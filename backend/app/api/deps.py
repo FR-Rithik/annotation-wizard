@@ -41,12 +41,17 @@ def get_current_user(
         ) from exc
 
     user = db.get(User, user_uuid)
-    if user is None or not user.is_active:
+    if (
+        user is None
+        or not user.is_active
+        or int(payload.get("auth_version", 0)) != user.auth_version
+    ):
         raise AppError(
             "unauthorized", "Account is inactive or missing", status.HTTP_401_UNAUTHORIZED
         )
 
     user_id_var.set(str(user.id))
+    request.state.user_id = str(user.id)
 
     # Refresh sliding JWT up to absolute session limit
     auth_time = int(payload.get("auth_time", payload.get("iat", 0)))
@@ -55,6 +60,7 @@ def get_current_user(
         role=user.role,
         settings=settings,
         auth_time=auth_time,
+        auth_version=user.auth_version,
     )
     response.set_cookie(
         key=settings.cookie_name,

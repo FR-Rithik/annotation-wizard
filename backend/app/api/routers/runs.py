@@ -26,6 +26,7 @@ from app.core.contracts import (
     RunStatus,
 )
 from app.core.errors import AppError
+from app.core.pagination import decode_id_cursor, encode_id_cursor
 from app.db.models import (
     Dataset,
     DatasetItem,
@@ -462,26 +463,36 @@ class RunEventOut(BaseModel):
     created_at: datetime
 
 
-@router.get("/{run_id}/events", response_model=list[RunEventOut])
+@router.get("/{run_id}/events", response_model=CursorPage[RunEventOut])
 def list_run_events(
     run_id: uuid.UUID,
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    cursor: str | None = Query(default=None),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> list[RunEventOut]:
+) -> CursorPage[RunEventOut]:
     run = _get_owned_run(db, run_id, user.id)
-    events = list(
-        db.scalars(select(RunEvent).where(RunEvent.run_id == run.id).order_by(RunEvent.id.asc())).all()
+    cursor_id = decode_id_cursor(cursor)
+    stmt = select(RunEvent).where(RunEvent.run_id == run.id)
+    if cursor_id is not None:
+        stmt = stmt.where(RunEvent.id < cursor_id)
+    rows = list(db.scalars(stmt.order_by(RunEvent.id.desc()).limit(limit + 1)).all())
+    has_more = len(rows) > limit
+    page_rows = rows[:limit]
+    return CursorPage(
+        items=[
+            RunEventOut(
+                id=ev.id,
+                event_type=ev.event_type,
+                message=ev.message,
+                payload=ev.payload,
+                created_at=ev.created_at,
+            )
+            for ev in page_rows
+        ],
+        next_cursor=encode_id_cursor(page_rows[-1].id) if has_more else None,
+        has_more=has_more,
     )
-    return [
-        RunEventOut(
-            id=ev.id,
-            event_type=ev.event_type,
-            message=ev.message,
-            payload=ev.payload,
-            created_at=ev.created_at,
-        )
-        for ev in events
-    ]
 
 
 @router.post("/{run_id}/cancel", response_model=RunOut)

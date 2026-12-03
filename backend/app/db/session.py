@@ -13,18 +13,20 @@ from app.core.config import get_settings
 
 
 @lru_cache
-def get_engine() -> Engine:
+def get_engine(database_url: str | None = None) -> Engine:
     settings = get_settings()
     return create_engine(
-        settings.database_url,
+        database_url or settings.database_url,
         pool_pre_ping=True,
         future=True,
     )
 
 
 @lru_cache
-def get_session_factory() -> sessionmaker[Session]:
-    return sessionmaker(bind=get_engine(), autoflush=False, expire_on_commit=False)
+def get_session_factory(database_url: str | None = None) -> sessionmaker[Session]:
+    return sessionmaker(
+        bind=get_engine(database_url), autoflush=False, expire_on_commit=False
+    )
 
 
 def get_db() -> Generator[Session, None, None]:

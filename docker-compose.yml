@@ -6,35 +6,89 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       POSTGRES_DB: ${POSTGRES_DB:-annotation_wizard}
     ports:
-      - "${POSTGRES_HOST_PORT:-5433}:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    networks:
+      - backend
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
       interval: 5s
       timeout: 5s
       retries: 10
+
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    command: >
+      sh -c "alembic upgrade head && python -m app.db.rotate_runtime_roles && python -m app.db.seed"
+    environment:
+      DATABASE_URL: postgresql+psycopg://aw_app:${APP_DB_PASSWORD:-aw_app_dev_password}@db:5432/${POSTGRES_DB:-annotation_wizard}
+      MIGRATION_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-annotation_wizard}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-aw_app_dev_password}
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:-aw_worker_dev_password}
+      MAINTENANCE_DB_PASSWORD: ${MAINTENANCE_DB_PASSWORD:-aw_maintenance_dev_password}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      SERVICE_ROLE: migration
+      DATA_DIR: /data
+      SECRET_KEY: ${SECRET_KEY:-dev-secret-key-change-me-in-production-32bytes}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+    volumes:
+      - appdata:/data
+      - modeldata:/data/models
+    networks:
+      - backend
+    depends_on:
+      db:
+        condition: service_healthy
 
   api:
     build:
       context: .
       dockerfile: docker/backend.Dockerfile
-    command: >
-      sh -c "alembic upgrade head && python -m app.db.seed && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-annotation_wizard}
+      DATABASE_URL: postgresql+psycopg://aw_app:${APP_DB_PASSWORD:-aw_app_dev_password}@db:5432/${POSTGRES_DB:-annotation_wizard}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-aw_app_dev_password}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      SERVICE_ROLE: api
       DATA_DIR: /data
       SECRET_KEY: ${SECRET_KEY:-dev-secret-key-change-me-in-production-32bytes}
-      ALLOWED_ORIGINS: http://localhost:8080,http://localhost:5173
-      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-admin@example.com}
-      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-AdminPass123!}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8080,http://localhost:5173}
+      AUTH_RATE_LIMIT_IP_ATTEMPTS: ${AUTH_RATE_LIMIT_IP_ATTEMPTS:-30}
+      AUTH_RATE_LIMIT_ACCOUNT_ATTEMPTS: ${AUTH_RATE_LIMIT_ACCOUNT_ATTEMPTS:-8}
+      AUTH_RATE_LIMIT_WINDOW_SECONDS: ${AUTH_RATE_LIMIT_WINDOW_SECONDS:-900}
+      PASSWORD_RESET_TOKEN_MINUTES: ${PASSWORD_RESET_TOKEN_MINUTES:-30}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+      MAX_IMAGES: ${MAX_IMAGES:-500}
+      MAX_ROWS: ${MAX_ROWS:-5000}
+      MAX_TEXT_CHARS: ${MAX_TEXT_CHARS:-5000}
+      DATASET_TTL_DAYS: ${DATASET_TTL_DAYS:-30}
+      EXPORT_TTL_DAYS: ${EXPORT_TTL_DAYS:-30}
+      DEMO_TTL_HOURS: ${DEMO_TTL_HOURS:-24}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - appdata:/data
+      - modeldata:/data/models
+    networks:
+      - default
+      - backend
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   worker:
     build:
@@ -42,11 +96,31 @@ services:
       dockerfile: docker/backend.Dockerfile
     command: python -m app.worker.main
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-annotation_wizard}
+      WORKER_DATABASE_URL: postgresql+psycopg://aw_worker:${WORKER_DB_PASSWORD:-aw_worker_dev_password}@db:5432/${POSTGRES_DB:-annotation_wizard}
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:-aw_worker_dev_password}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      SERVICE_ROLE: worker
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
       DATA_DIR: /data
       SECRET_KEY: ${SECRET_KEY:-dev-secret-key-change-me-in-production-32bytes}
+      MAX_ZIP_MEMBERS: ${MAX_ZIP_MEMBERS:-1000}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+      MAX_IMAGES: ${MAX_IMAGES:-500}
+      MAX_ROWS: ${MAX_ROWS:-5000}
+      MAX_TEXT_CHARS: ${MAX_TEXT_CHARS:-5000}
+      DATASET_TTL_DAYS: ${DATASET_TTL_DAYS:-30}
+      EXPORT_TTL_DAYS: ${EXPORT_TTL_DAYS:-30}
+      DEMO_TTL_HOURS: ${DEMO_TTL_HOURS:-24}
+      RETENTION_BATCH_SIZE: ${RETENTION_BATCH_SIZE:-100}
+      MAINTENANCE_INTERVAL_SECONDS: ${MAINTENANCE_INTERVAL_SECONDS:-60}
+      HEARTBEAT_SECONDS: ${HEARTBEAT_SECONDS:-10}
+      STALL_SECONDS: ${STALL_SECONDS:-120}
+      WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-1.0}
+    networks:
+      - backend
     volumes:
       - appdata:/data
+      - modeldata:/data/models:ro
     depends_on:
       api:
         condition: service_started
@@ -59,7 +133,39 @@ services:
       - "8080:80"
     depends_on:
       - api
+    networks:
+      - default
+
+  backup:
+    image: postgres:16-alpine
+    profiles: ["ops"]
+    entrypoint: ["/bin/sh"]
+    command: ["/scripts/backup.sh"]
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: ${POSTGRES_DB:-annotation_wizard}
+      PGUSER: aw_maintenance
+      PGPASSWORD: ${MAINTENANCE_DB_PASSWORD:-aw_maintenance_dev_password}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - appdata:/data:ro
+      - modeldata:/data/models:ro
+      - ./backups:/backups
+      - ./scripts:/scripts:ro
+    networks:
+      - backend
+    depends_on:
+      db:
+        condition: service_healthy
 
 volumes:
   pgdata:
   appdata:
+  modeldata:
+
+networks:
+  backend:
+    internal: true

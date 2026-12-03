@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -31,7 +32,10 @@ def record_audit(
     user_agent: str | None = None
     if request is not None:
         if request.client and request.client.host:
-            ip_addr = request.client.host
+            try:
+                ip_addr = str(ipaddress.ip_address(request.client.host))
+            except ValueError:
+                ip_addr = None
         ua = request.headers.get("User-Agent")
         if ua:
             user_agent = ua[:300]
@@ -61,6 +65,7 @@ def record_review_saved_summary(
     request: Request | None = None,
 ) -> bool:
     """Emit at most one review_saved run event and review.saved audit event per 5-min window."""
+    db.execute(select(Run.id).where(Run.id == run.id).with_for_update())
     cutoff = datetime.now(UTC) - timedelta(seconds=REVIEW_SUMMARY_WINDOW_SECONDS)
     recent = db.scalar(
         select(RunEvent.id)

@@ -1,9 +1,9 @@
 # Agent Handoff & Project State
 
 **Last updated:** 2026-12-02  
-**Current status:** Phases 0, 1, 2, 3, and 4 are **complete and verified**. Next up is **Phase 5 — History and audit**.
+**Current status:** Phases 0 through 6 are complete and verified. Phase 7 is deferred until selected by the owner.
 
-Read [AGENTS.md](../AGENTS.md), [SPEC.md](SPEC.md), [diagrams.md](diagrams.md), and [DECISIONS.md](DECISIONS.md) before making changes. Follow the phase-gate rule strictly: finish Phase 5 and verify its gate before starting Phase 6.
+Read the project instructions and specification before changes. Phase 6's security and restore gates are verified. Do not start Phase 7 until the owner selects it.
 
 ---
 
@@ -16,8 +16,8 @@ Read [AGENTS.md](../AGENTS.md), [SPEC.md](SPEC.md), [diagrams.md](diagrams.md), 
 | **Phase 2 — Image review & export** | Done | `ruff`, `mypy`, `test_phase2_review_and_export.py` passed against Postgres 16, `frontend` `npm run build` passed |
 | **Phase 3 — Text adapter (`onnx_text_classifier`)** | Done | `ruff`, `mypy` (46 files), `test_phase3_text.py` passed, `frontend` `npm run build` passed |
 | **Phase 4 — Roles & model registry** | Done | `ruff`, `mypy` (48 files), `test_phase4_admin_and_roles.py` (access matrix, pickle rejection, smoke test, immutability, demo quota, admin register + user run) passed, `frontend` `npm run build` passed |
-| **Phase 5 — History & audit** | **Next** | — |
-| Phase 6 — Hardening & operations | Pending | — |
+| **Phase 5 — History & audit** | Done | Ruff, mypy, full pytest (24 passed against a disposable PostgreSQL database), frontend TypeScript check and Vite production build |
+| **Phase 6 — Hardening & operations** | Done | Ruff, mypy (59 files), full pytest (36 passed against disposable PostgreSQL 16), frontend TypeScript + Vite production build, Compose config parsed; PostgreSQL 16 dump/restore and storage extraction verified |
 
 ---
 
@@ -25,19 +25,20 @@ Read [AGENTS.md](../AGENTS.md), [SPEC.md](SPEC.md), [diagrams.md](diagrams.md), 
 
 ### Backend (`backend/`)
 - **Python:** 3.12 virtualenv at `backend/.venv` (managed with `uv`).
-- **Pytest temp dir:** `backend/pyproject.toml` sets `addopts = "--basetemp=.pytest-tmp"` so temp directories stay inside the workspace.
+- **Pytest temp dir:** Integration fixtures require TEST_DATABASE_URL and truncate that database; always point it to a disposable PostgreSQL database. Use --basetemp under the system temp directory if the repository pytest cache is read-only.
 - **Run lint, type-check, and unit tests:**
   ```powershell
   cd "d:\Software_project_from_github\Annotation Wizard v2\backend"
   .venv\Scripts\ruff.exe check app tests
   .venv\Scripts\mypy.exe app tests
+  $env:TEST_DATABASE_URL = "postgresql+psycopg://<test-admin>:<password>@localhost:5433/annotation_wizard_test"
   .venv\Scripts\pytest.exe -v
   ```
 - **PostgreSQL 16 for E2E / service tests:**
   - Port `5432` was already allocated on this machine, so `docker-compose.yml` maps `${POSTGRES_HOST_PORT:-5433}:5432`.
   - Start DB: `docker compose up -d db`
-  - Test URL: `postgresql+psycopg://postgres:postgres@localhost:5433/annotation_wizard`
-  - Run DB E2E test: `.venv\Scripts\pytest.exe tests/test_phase1_e2e_postgres.py -v`
+  - Set `TEST_DATABASE_URL` to a disposable database on that PostgreSQL instance before integration tests; never use the application database because test fixtures truncate it.
+  - Run DB tests: `.venv\Scripts\pytest.exe -v`
 
 ### Frontend (`frontend/`)
 - **Node:** v18.17.0 / npm 9.8.1.
@@ -48,7 +49,7 @@ Read [AGENTS.md](../AGENTS.md), [SPEC.md](SPEC.md), [diagrams.md](diagrams.md), 
   ```
 
 ### Full Stack (`docker-compose.yml`)
-- Services: `db` (Postgres 16 on host port `5433`), `api` (runs `alembic upgrade head`, `python -m app.db.seed`, and `uvicorn` on `8000`), `worker` (`python -m app.worker.main`), `web` (Nginx on `8080`).
+- Services: db (Postgres 16 on host port 5433), one-shot migrate (Alembic, role rotation and seed), api (Uvicorn on 8000), worker (inference and retention), web (Nginx on 8080), and optional backup (ops profile). Docker Compose execution requires a running daemon.
 
 ---
 
@@ -64,7 +65,7 @@ backend/
     text_classifier_tiny.onnx             # tiny ONNX text classifier fixture
     tokenizer.json                        # vocab fixture for tiny text classifier
   app/
-    main.py                               # FastAPI app, CORS, X-Request-Id, exception handlers, bootstrap admin
+    main.py                               # FastAPI app, CORS, X-Request-Id, exception handlers
     adapters/
       base.py                             # Adapter Protocol, TaskType, DataType, AnnotationKind, ItemError, AdapterError
       registry.py                         # AdapterRegistry
@@ -83,26 +84,32 @@ backend/
         admin.py                          # /admin/adapters, models, versions (activate/retire/immutability), users, runs, stats
         ops.py                            # /health, /ready
     core/
-      config.py                           # Settings (env vars + demo quotas)
+      config.py                           # Settings, production validation, retention and security limits
       contracts.py                        # Enums, run state machine, BBoxPayload, LabelPayload, ErrorResponse, CursorPage
+      pagination.py                       # Opaque keyset cursors for append-only feeds
       errors.py                           # AppError + canonical {"error": {"code", "message", "details", "request_id"}}
       logging.py                          # JSON formatter with request_id & user_id contextvars
       security.py                         # Argon2id (min 10 chars), HS256 JWT (30m idle / 8h max), CSRF token
     db/
       session.py                          # get_engine, get_session_factory, get_db
       models.py                           # All 11 ORM models (users..audit_logs, JSONB(none_as_null=True) on annotations)
-      seed.py                             # Seeds Platform Admin + Road Damage Detector v1.0.0 + Sentiment Classifier v1.0.0
+      seed.py                             # Migration service seeds first admin and bundled ONNX models
       migrations/versions/
         0001_initial_schema.py
         0002_annotation_immutability_trigger.py
+        0003_audit_append_only_and_role.py
+        0004_runtime_database_roles.py
+        0005_phase6_hardening.py
     services/
       review.py                           # Annotation lifecycle, 409 conflict detection, bulk-accept, single-label delete guard
+      audit.py                           # Append-only audit writes and summarized review events
     storage/
       base.py                             # StorageBackend Protocol & validate_storage_key
       local.py                            # LocalStorageBackend (atomic tmp+replace writes)
     worker/
-      processor.py                        # process_one_dataset, process_one_export, claim_next_run, recover_stalled_runs, execute_run
-      main.py                             # Polling loop + SIGINT/SIGTERM graceful shutdown
+      processor.py                        # Dataset/export processing, run claiming and recovery
+      maintenance.py                      # Batched dataset/export/reset-token expiry
+      main.py                             # Polling, retention scheduler, graceful shutdown
   tests/
     test_phase0_contracts.py
     test_phase1_yolo.py
@@ -110,6 +117,9 @@ backend/
     test_phase2_review_and_export.py
     test_phase3_text.py
     test_phase4_admin_and_roles.py
+    test_phase5_history_audit.py
+    test_phase5_pagination.py
+    test_phase6_security.py
 
 frontend/
   src/
@@ -117,9 +127,11 @@ frontend/
     components/
       BoxEditor.tsx                       # Interactive canvas bbox editor + keyboard shortcuts + autosave
       LabelTable.tsx                      # Text classification review table + bulk accept + keyboard shortcuts
-      AdminConsole.tsx                    # Admin models/versions/users/runs/stats console
+      AdminConsole.tsx                    # Admin models/versions/users/runs/stats and metrics console
+      AuditLogPanel.tsx                  # Filterable admin audit log
+      RunTimeline.tsx                    # Owner-scoped run event timeline
       PredictionViewer.tsx                # Phase 1 read-only bbox viewer
-    App.tsx                               # Auth, Workspace (Image & Text upload/run/review/export), Admin switcher
+    App.tsx                               # Auth/reset, image and text review, exports, admin console
 ```
 
 ---
@@ -134,18 +146,29 @@ frontend/
 
 ---
 
-## 5. Next Step: Phase 5 — History & Audit
+## 5. Phase 6 Gate and Next Step
 
-**Requirements:** `AUD-01`..`AUD-04`, `JOB-09`.  
-**Gate:** Audit entries cannot be changed through the application database role.
+Phase 5 (AUD-01 through AUD-04 and JOB-09) remains complete. The API and worker use separate non-superuser roles; each role has only SELECT and INSERT privileges on audit_logs, backed by a mutation-blocking trigger. The owner-scoped run timeline and filtered audit log use opaque keyset cursors and are available in the frontend.
 
-### Phase 5 Implementation Checklist
-1. **Database Roles & Append-Only Audit (`0003_audit_append_only_roles.py`):**
-   - Create `aw_app` / `aw_worker` roles with `INSERT` and `SELECT` only on `audit_logs` (no `UPDATE` or `DELETE`), plus a defensive `BEFORE UPDATE OR DELETE` trigger on `audit_logs`.
-2. **Audit Service (`backend/app/services/audit.py`):**
-   - Emit `audit_logs` for `auth.*`, `user.*`, `model.*`, `model_version.*`, `dataset.*`, `run.*`, `review.saved` (summarized, max 1 per run per 5-minute window), `export.*`, `access.denied`, `admin.view_user_data`.
-3. **Endpoints (`GET /runs/{id}/events`, `GET /admin/audit-logs`):**
-   - Filterable by `actor_id`, `action`, `entity_type`, `entity_id`, `from`, `to` with cursor pagination.
-4. **Frontend:**
-   - Run timeline view (`run_events`) on run workspace and filterable Audit Log tab in `AdminConsole`.
-5. **Tests:** Verify `UPDATE`/`DELETE` on `audit_logs` fails under the app DB role, verify `review.saved` throttling, and verify `admin.view_user_data`.
+Phase 5 gate: backend/tests/test_phase5_history_audit.py connects as both runtime roles and verifies audit updates and deletes are denied. It also checks review-summary throttling, persisted edits, admin.view_user_data, audit filters, and paginated run events.
+
+Phase 6 adds authentication throttling and single-use password reset, bounded retention jobs,
+admin operational metrics, hardened proxy headers and ZIP limits, separate migration/runtime/
+maintenance credentials, and backup/restore scripts. Bootstrap credentials are supplied only to
+the migration service. See docs/RUNBOOK.md for deployment and recovery steps.
+
+Phase 6 gate evidence from the latest verification:
+
+- ruff check app tests and mypy app tests passed.
+- Full pytest suite passed: 36 tests against a newly created disposable PostgreSQL 16 database.
+- Frontend TypeScript build and Vite production bundle passed. The machine's npm launcher could
+  not access its user-profile path, so the installed Node entry points were run directly.
+- docker compose config --quiet passed. The Docker daemon was unavailable, so Compose containers
+  were not started.
+- A disposable PostgreSQL 16 restore drill passed with the read-only maintenance role, restored
+  migration metadata and a sentinel row, then verified storage archive extraction. The host only
+  has PostgreSQL 18 client tools; its generated SET transaction_timeout line was omitted for
+  PostgreSQL 16 compatibility. The committed Compose drill uses matching postgres:16-alpine
+  tools.
+
+Phase 7 is later roadmap work. Wait for the owner to choose it before starting.

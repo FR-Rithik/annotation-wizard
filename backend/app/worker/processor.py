@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, select, text
+from sqlalchemy import CursorResult, or_, select, text
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from app.adapters.base import (
@@ -98,6 +98,7 @@ def process_one_dataset(
         options: dict[str, Any] = {
             "max_images": settings.demo_max_images if is_demo else settings.max_images,
             "max_upload_mb": settings.max_upload_mb,
+            "max_zip_members": settings.max_zip_members,
             "max_image_mb": settings.max_image_mb,
             "max_image_pixels": settings.max_image_pixels,
             "max_zip_ratio": settings.max_zip_ratio,
@@ -424,7 +425,10 @@ def process_one_export(
     with session_factory() as db:
         exp = db.scalar(
             select(Export)
-            .where(Export.status == ExportStatus.QUEUED.value)
+            .where(
+                Export.status == ExportStatus.QUEUED.value,
+                or_(Export.expires_at.is_(None), Export.expires_at > datetime.now(UTC)),
+            )
             .order_by(Export.created_at.asc())
             .with_for_update(skip_locked=True)
             .limit(1)
@@ -443,6 +447,7 @@ def process_one_export(
         if run is None:
             exp.status = ExportStatus.FAILED.value
             exp.error_message = "Run not found"
+            exp.completed_at = datetime.now(UTC)
             db.commit()
             return True
         ds = db.get(Dataset, run.dataset_id)
@@ -450,6 +455,7 @@ def process_one_export(
         if ds is None or mv is None:
             exp.status = ExportStatus.FAILED.value
             exp.error_message = "Dataset or model version missing"
+            exp.completed_at = datetime.now(UTC)
             db.commit()
             return True
         model = db.get(Model, mv.model_id)
@@ -554,6 +560,7 @@ def process_one_export(
                 storage.put_bytes(export_key, zip_bytes)
 
                 exp.status = ExportStatus.READY.value
+                exp.completed_at = datetime.now(UTC)
                 exp.file_path = export_key
                 exp.file_sha256 = hashlib.sha256(zip_bytes).hexdigest()
                 exp.size_bytes = len(zip_bytes)
@@ -568,10 +575,11 @@ def process_one_export(
                     )
                 )
                 db.commit()
-        except Exception as exc:
+        except Exception:
             exp.status = ExportStatus.FAILED.value
-            exp.error_message = str(exc)
+            exp.error_message = "Export generation failed; check operator logs using the export ID."
+            exp.completed_at = datetime.now(UTC)
             db.commit()
-            logger.exception("Export %s failed", exp.id)
+            logger.error("Export %s failed", exp.id)
 
         return True

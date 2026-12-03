@@ -36,9 +36,13 @@ def seed_initial_data(fixture_onnx: Path | None = None) -> None:
     with session_factory() as db:
         admin = db.scalar(select(User).where(User.role == UserRole.ADMIN.value).limit(1))
         if admin is None:
+            if not settings.bootstrap_admin_email or not settings.bootstrap_admin_password:
+                raise RuntimeError(
+                    "Set BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD before seeding"
+                )
             admin = User(
-                email=(settings.bootstrap_admin_email or "admin@example.com").strip().lower(),
-                password_hash=hash_password(settings.bootstrap_admin_password or "AdminPass123!"),
+                email=settings.bootstrap_admin_email.strip().lower(),
+                password_hash=hash_password(settings.bootstrap_admin_password),
                 display_name="Platform Admin",
                 role=UserRole.ADMIN.value,
                 is_active=True,

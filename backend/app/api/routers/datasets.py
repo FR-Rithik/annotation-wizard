@@ -48,6 +48,7 @@ class DatasetOut(BaseModel):
 class DatasetPatchRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     text_column: str | None = Field(default=None, min_length=1, max_length=200)
+    extend_by_days: int | None = Field(default=None, ge=1, le=365)
 
 
 class DatasetItemOut(BaseModel):
@@ -199,20 +200,48 @@ def get_dataset(
 def patch_dataset(
     dataset_id: uuid.UUID,
     body: DatasetPatchRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DatasetOut:
     ds = _get_owned_dataset(db, dataset_id, user.id)
+    changed_fields: list[str] = []
     if body.name is not None:
-        ds.name = body.name.strip()
+        name = body.name.strip()
+        if name != ds.name:
+            ds.name = name
+            changed_fields.append("name")
     if body.text_column is not None and ds.data_type == DataType.TEXT.value:
         new_col = body.text_column.strip()
         if new_col != ds.text_column:
             ds.text_column = new_col
+            changed_fields.append("text_column")
             for item in list(ds.items):
                 db.delete(item)
             ds.item_count = 0
             ds.status = DatasetStatus.VALIDATING.value
+    if body.extend_by_days is not None:
+        if user.role == "demo":
+            raise AppError(
+                "retention_extension_unavailable",
+                "Demo data uses a fixed retention period",
+                status.HTTP_403_FORBIDDEN,
+            )
+        now = datetime.now(UTC)
+        expiry_base = max(ds.expires_at or now, now)
+        ds.expires_at = expiry_base + timedelta(days=body.extend_by_days)
+        changed_fields.append("expires_at")
+    if changed_fields:
+        record_audit(
+            db,
+            actor_id=user.id,
+            actor_role=user.role,
+            action="dataset.update",
+            entity_type="dataset",
+            entity_id=str(ds.id),
+            request=request,
+            details={"fields": changed_fields},
+        )
     db.commit()
     db.refresh(ds)
     return _to_dataset_out(ds)

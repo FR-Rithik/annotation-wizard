@@ -3,21 +3,25 @@ import {
   api,
   type AdminAdapter,
   type AdminModel,
+  type AdminMetrics,
   type AdminStats,
   type AdminUser,
   type Run,
 } from "../api/client";
+import { AuditLogPanel } from "./AuditLogPanel";
 
 interface Props {
   onError: (msg: string) => void;
 }
 
 export function AdminConsole({ onError }: Props) {
+  const [activeTab, setActiveTab] = useState<"overview" | "audit">("overview");
   const [adapters, setAdapters] = useState<AdminAdapter[]>([]);
   const [models, setModels] = useState<AdminModel[]>([]);
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [stats, setStats] = useState<AdminStats | null>(null);
+  const [metrics, setMetrics] = useState<AdminMetrics | null>(null);
 
   // Create model form
   const [slug, setSlug] = useState("");
@@ -38,18 +42,20 @@ export function AdminConsole({ onError }: Props) {
   const [uRole, setURole] = useState("user");
 
   const reload = async () => {
-    const [a, m, u, r, s] = await Promise.all([
+    const [a, m, u, r, s, metricsSnapshot] = await Promise.all([
       api.adminAdapters(),
       api.adminModels(),
       api.adminUsers(),
       api.adminRuns(),
       api.adminStats(),
+      api.adminMetrics(),
     ]);
     setAdapters(a);
     setModels(m);
     setUsers(u);
     setRuns(r.items);
     setStats(s);
+    setMetrics(metricsSnapshot);
     if (!targetModelId && m[0]) setTargetModelId(m[0].id);
   };
 
@@ -109,6 +115,26 @@ export function AdminConsole({ onError }: Props) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
+      <nav className="admin-tabs" aria-label="Admin sections">
+        <button
+          type="button"
+          className={activeTab === "overview" ? "" : "secondary"}
+          onClick={() => setActiveTab("overview")}
+        >
+          Overview
+        </button>
+        <button
+          type="button"
+          className={activeTab === "audit" ? "" : "secondary"}
+          onClick={() => setActiveTab("audit")}
+        >
+          Audit Log
+        </button>
+      </nav>
+      {activeTab === "audit" ? (
+        <AuditLogPanel onError={onError} />
+      ) : (
+        <>
       {stats && (
         <div className="card">
           <h2>System Overview</h2>
@@ -117,6 +143,28 @@ export function AdminConsole({ onError }: Props) {
             <div>Models: <strong>{stats.models_count}</strong></div>
             <div>Datasets: <strong>{stats.datasets_count}</strong></div>
             <div>Storage: <strong>{(stats.storage_bytes / (1024 * 1024)).toFixed(2)} MB</strong></div>
+          </div>
+        </div>
+      )}
+
+      {metrics && (
+        <div className="card">
+          <h2>Operations (last 24 hours)</h2>
+          <div className="metrics-grid">
+            <div>Queued runs: <strong>{metrics.queue_depth}</strong></div>
+            <div>Uploads: <strong>{metrics.uploads_24h.count}</strong></div>
+            <div>
+              Upload volume: <strong>{(metrics.uploads_24h.bytes / (1024 * 1024)).toFixed(2)} MB</strong>
+            </div>
+            <div>Inference p95: <strong>{metrics.inference_ms.p95 ?? "—"} ms</strong></div>
+            <div>Export build p95: <strong>{metrics.export_build_ms.p95 ?? "—"} ms</strong></div>
+          </div>
+          <div className="metrics-adapters">
+            {Object.entries(metrics.failure_rate_by_adapter).map(([adapter, rate]) => (
+              <span key={adapter} className="badge">
+                {adapter}: {(rate * 100).toFixed(1)}% failed
+              </span>
+            ))}
           </div>
         </div>
       )}
@@ -311,6 +359,8 @@ export function AdminConsole({ onError }: Props) {
           </div>
         ))}
       </div>
+        </>
+      )}
     </div>
   );
 }

@@ -35,6 +35,7 @@ def create_session_token(
     role: str,
     settings: Settings,
     auth_time: int | None = None,
+    auth_version: int = 0,
 ) -> str:
     now = datetime.now(UTC)
     now_ts = int(now.timestamp())
@@ -47,6 +48,7 @@ def create_session_token(
         "role": role,
         "iat": now_ts,
         "auth_time": session_start,
+        "auth_version": auth_version,
         "exp": exp,
     }
     return jwt.encode(payload, settings.secret_key, algorithm="HS256")
